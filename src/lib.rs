@@ -22,6 +22,16 @@
 //!   - Images from the same series (Series Instance UID) and acquisition
 //!     (Acquisition Number)
 //!
+//!   Slice extraction comes in two flavors:
+//!   - [`Volume::get_image_from_axis`] renders grayscale u8 images with a
+//!     DICOM linear VOI window fused into the SIMD/GPU pipeline. The window
+//!     is given in rescaled units (HU for CT); when none is passed, the
+//!     series' `WindowCenter`/`WindowWidth` is applied automatically (the
+//!     +32768 offset of signed CT volumes is handled internally).
+//!   - [`Volume::get_u16_slice_from_axis`] returns the raw 16-bit values
+//!     without any windowing or normalization, for ML pipelines or
+//!     consumers that window the data interactively.
+//!
 //!   Contributions are highly welcome!
 //!
 //! # Roadmap
@@ -49,6 +59,8 @@
 //!         volume.dim().2 / 2,
 //!         Orientation::Sagittal,
 //!         Interpolation::Linear,
+//!         // None -> the series' WindowCenter/WindowWidth, or full range
+//!         None,
 //!         None,
 //!     )
 //!     .await

@@ -21,7 +21,7 @@ Library crate (`cdylib` + `rlib`) plus a cargo example. No binary, no workspace.
 | `Interpolation` | `dicom_volume::enums::Interpolation` |
 | `SortBy` | `dicom_volume::enums::SortBy` |
 
-`Volume::get_image_from_axis(index, orientation, interpolation, Option<&GpuInterpolator>)` is `async`; pass `Some(&gpu)` to interpolate on the GPU, `None` for the CPU (rayon) path.
+`Volume::get_image_from_axis(index, orientation, interpolation, window, Option<&GpuInterpolator>)` is `async`; pass `Some(&gpu)` to interpolate on the GPU, `None` for the CPU (rayon) path. `window: Option<(center, width)>` is a VOI window in rescaled (HU) units — `None` auto-applies `default_window` (with the +32768 offset when `signed`), falling back to full-range normalize. Windowing is fused into the SIMD lerp and the GPU shader (`WindowTransform`, crate-private in `volume.rs`) and must run *before* the u8 conversion. `Volume::get_u16_slice_from_axis(...)` returns raw (unwindowed, unnormalized) interpolated `Array2<u16>` data.
 
 ### Mod structure
 
@@ -32,7 +32,7 @@ Library crate (`cdylib` + `rlib`) plus a cargo example. No binary, no workspace.
 | `src/volume.rs` | `Volume` — holds `Array3<u16>` data, extracts slices along axial/coronal/sagittal axes |
 | `src/enums.rs` | `Orientation`, `Interpolation`, `SortBy` |
 | `src/interpolator.rs` | `Interpolator` (crate-private) — isotropic dimension calc + scalar bilinear interpolation (reference for the SIMD path) |
-| `src/simd.rs` | SIMD (crate-private, `wide::f32x8`) row lerp + u16→u8 normalization — bit-identical to the scalar reference |
+| `src/simd.rs` | SIMD (crate-private, `wide::f32x8`) row lerp with selectable output stage (full-range u8 normalize / fused VOI window / raw u16) — each bit-identical to its scalar reference |
 | `src/gpu_interpolator.rs` | `GpuInterpolator` — wgpu compute-shader interpolation |
 | `src/shaders/volume_slice_f16.wgsl` | WGSL compute shader (f16 texture samples), `include_str!`-ed by `gpu_interpolator.rs` |
 | `examples/bench_slices.rs` | CPU vs GPU timing bench, writes `result_cpu.png` / `result_gpu.png` |
@@ -43,11 +43,11 @@ Library crate (`cdylib` + `rlib`) plus a cargo example. No binary, no workspace.
 `Volume.data` is `ndarray::Array3<u16>` with dimensions `(depth, height, width)` i.e. `(z, y, x)`. The `dim()` method returns `(z, y, x)`.
 
 - `Volume.signed` — true when samples were stored signed (`PixelRepresentation` = 1, typical CT). Signed samples are stored shifted by **+32768** so they fit u16: true HU values are volume values minus 32768.
-- `Volume.default_window` — `Option<(center, width)>` from `WindowCenter`/`WindowWidth`, in rescaled units (HU for CT), usable directly (plus the +32768 offset when `signed`).
+- `Volume.default_window` — `Option<(center, width)>` from `WindowCenter`/`WindowWidth`, in rescaled units (HU for CT), usable directly (plus the +32768 offset when `signed`). Applied automatically by `get_image_from_axis` when its `window` argument is `None`.
 
 ### GPU pipeline
 
-wgpu 27: volume uploaded once as a 3D `R16Float` texture with a linear-filtering sampler (f16 shader variant); slice interpolation runs as a compute shader (workgroup size 8), results copied back via staging buffer. `GpuInterpolator::new(&volume.data)` — spacing is no longer a parameter.
+wgpu 27: volume uploaded once as a 3D `R16Float` texture with a linear-filtering sampler (f16 shader variant); slice interpolation runs as a compute shader (workgroup size 8), results copied back via staging buffer. `GpuInterpolator::new(&volume.data)` — spacing is no longer a parameter. The shader has three output modes selected via a `mode` uniform: 0 = full-range u8, 1 = windowed u8 (`window_lo`/`window_scale` uniforms), 2 = raw u16 (one value per `u32`, truncated on readback). Windowed GPU output inherits the f16 texture precision: per-pixel error up to ~2⁻¹¹ of the value scaled by the window — `tests/gpu_cpu_parity.rs` bounds it window-aware.
 
 ### DICOM assumptions (hard-coded in `VolumeLoader`)
 
@@ -60,7 +60,7 @@ wgpu 27: volume uploaded once as a 3D `R16Float` texture with a linear-filtering
 
 ## Testing
 
-25 unit tests + 1 doctest. `volume_loader` tests build synthetic `FileDicomObject<InMemDicomObject>`s in memory (`synthetic_object` helper in `src/volume_loader.rs`) — no `.dcm` files required. `volume::tests::simd_interpolation_matches_scalar_reference` and `volume::tests::simd_normalize_matches_scalar_reference` check both SIMD paths against the scalar reference bit-for-bit.
+31 unit tests + 3 GPU/CPU parity integration tests (`tests/gpu_cpu_parity.rs`, skipped without a wgpu adapter; prefers `dicom/`, falls back to a synthetic volume) + 1 doctest. `volume_loader` tests build synthetic `FileDicomObject<InMemDicomObject>`s in memory (`synthetic_object` helper in `src/volume_loader.rs`) — no `.dcm` files required. `volume::tests::simd_interpolation_matches_scalar_reference`, `simd_normalize_matches_scalar_reference`, `windowed_simd_interpolation_matches_scalar_reference`, `u16_interpolation_matches_scalar_reference` and `windowed_axial_image_matches_scalar_reference` check every SIMD output stage against its scalar reference bit-for-bit; `windowed_image_applies_default_window_end_to_end` covers the auto-window fallback with the signed offset.
 
 Gotcha: `to_multi_float32` does **not** split a single `Str` on `\`; multi-valued elements (e.g. `PixelSpacing`, multi-window `WindowCenter`) must be constructed as `PrimitiveValue::Strs([...])` with one entry per value. (Real files are unaffected — the parser splits them.)
 

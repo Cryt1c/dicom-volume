@@ -353,9 +353,7 @@ mod tests {
             elements.push(DataElement::new(
                 tags::PIXEL_SPACING,
                 VR::DS,
-                PrimitiveValue::Strs(
-                    ["0.5".to_string(), "0.5".to_string()].into_iter().collect(),
-                ),
+                PrimitiveValue::Strs(["0.5".to_string(), "0.5".to_string()].into_iter().collect()),
             ));
             elements.push(DataElement::new(tags::SLICE_THICKNESS, VR::DS, "1.0"));
         }
@@ -435,7 +433,13 @@ mod tests {
 
     #[test]
     fn load_extracts_default_window() {
-        let objects = [synthetic_object(0, &[100], None, Some((&["40"], &["400"])), true)];
+        let objects = [synthetic_object(
+            0,
+            &[100],
+            None,
+            Some((&["40"], &["400"])),
+            true,
+        )];
         let volume = VolumeLoader::load_from_dicom_objects(&objects, SortBy::None)
             .expect("should load volume");
         assert_eq!(volume.default_window, Some((40.0, 400.0)));

@@ -1,18 +1,18 @@
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Orientation {
     Axial = 0,
     Coronal = 1,
     Sagittal = 2,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub enum Interpolation {
     Linear,
     #[default]
     None,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 pub enum SortBy {
     #[default]
     ImagePositionPatient,

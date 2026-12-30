@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use wgpu::{PollType, util::DeviceExt};
 
 use crate::enums::Orientation;
+use crate::volume::WindowTransform;
 
 /// GPU slice interpolation using a wgpu compute shader.
 ///
@@ -11,12 +12,21 @@ use crate::enums::Orientation;
 /// linear-filtering sampler; extracting a slice then samples that texture
 /// on the GPU, which gives hardware-accelerated bilinear interpolation.
 ///
-/// The value range is normalized to `[0, 1]` on upload (`value / 65535`),
-/// so the extracted pixels are grayscale `u8` in `[0, 255]` — matching the
-/// CPU path. Signed CT volumes (see [`Volume::signed`]) are shifted, not
-/// rescaled, so the normalization applies unchanged.
+/// The value range is normalized to `[0, 1]` on upload (`value / 65535`);
+/// the shader scales back to volume values, so the output modes match
+/// the CPU path's semantics:
+///  - full-range u8 (`v / 65535 * 255`, the legacy default),
+///  - windowed u8 (`clamp((v - lo) * scale, 0, 255)` with the same
+///    transform the CPU path uses),
+///  - raw u16 (the resampled value itself, for consumers that window or
+///    analyze the 16-bit data downstream).
+///
+/// Signed CT volumes (see [`Volume::signed`]) are shifted, not rescaled,
+/// so window centers must be shifted by +32768 by the caller —
+/// [`Volume::get_image_from_axis`] does this for you.
 ///
 /// [`Volume::signed`]: crate::volume::Volume::signed
+/// [`Volume::get_image_from_axis`]: crate::volume::Volume::get_image_from_axis
 pub struct GpuInterpolator {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -26,6 +36,35 @@ pub struct GpuInterpolator {
     sampler: wgpu::Sampler,
     dimensions: (u32, u32, u32), // (depth, height, width)
 }
+
+/// Per-dispatch uniform block. The layout must match `Uniforms` in
+/// `src/shaders/volume_slice_f16.wgsl` (both sides are `repr(C)`/WGSL
+/// structs with explicit padding to 48 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    slice_index: u32,
+    orientation: u32,
+    output_width: u32,
+    output_height: u32,
+    volume_width: u32,
+    volume_height: u32,
+    volume_depth: u32,
+    /// Output mode — see the `MODE_*` constants.
+    mode: u32,
+    /// VOI window lower bound / scale in volume-value units for
+    /// `MODE_WINDOWED`; unused by the other modes.
+    window_lo: f32,
+    window_scale: f32,
+    _padding: [u32; 2],
+}
+
+/// Full-range u8 output (legacy `v / 65535 * 255` normalize).
+const MODE_FULL_RANGE: u32 = 0;
+/// Windowed u8 output: `clamp((v - window_lo) * window_scale, 0, 255)`.
+const MODE_WINDOWED: u32 = 1;
+/// Raw u16 output: the resampled volume value itself.
+const MODE_RAW_U16: u32 = 2;
 
 impl GpuInterpolator {
     /// Initializes the GPU pipeline and uploads the volume.
@@ -192,37 +231,19 @@ impl GpuInterpolator {
         }
     }
 
-    /// Extracts an interpolated slice on the GPU.
-    ///
-    /// Dispatches a compute shader that samples the volume texture along
-    /// the given `orientation` at `slice_index`, producing a grayscale
-    /// image of `target_width` × `target_height` pixels.
-    ///
-    /// Returns the pixel data as row-major `u8` values in `[0, 255]`
-    /// (length `target_width * target_height`). Callers usually go through
-    /// [`Volume::get_image_from_axis`] instead of calling this directly.
-    ///
-    /// [`Volume::get_image_from_axis`]: crate::volume::Volume::get_image_from_axis
-    pub async fn extract_slice(
+    /// Builds the uniform block for one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn uniforms(
         &self,
         slice_index: usize,
         orientation: Orientation,
         target_width: u32,
         target_height: u32,
-    ) -> Vec<u8> {
-        #[repr(C)]
-        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-        struct Uniforms {
-            slice_index: u32,
-            orientation: u32,
-            output_width: u32,
-            output_height: u32,
-            volume_width: u32,
-            volume_height: u32,
-            volume_depth: u32,
-            _padding: u32,
-        }
-        let uniforms = Uniforms {
+        mode: u32,
+        window_lo: f32,
+        window_scale: f32,
+    ) -> Uniforms {
+        Uniforms {
             slice_index: slice_index as u32,
             orientation: orientation as u32,
             output_width: target_width,
@@ -230,8 +251,24 @@ impl GpuInterpolator {
             volume_width: self.dimensions.2,
             volume_height: self.dimensions.1,
             volume_depth: self.dimensions.0,
-            _padding: 0,
-        };
+            mode,
+            window_lo,
+            window_scale,
+            _padding: [0; 2],
+        }
+    }
+
+    /// Runs one dispatch and reads the raw `u32` output buffer back.
+    ///
+    /// Every output mode stores one value per pixel in the low bits of a
+    /// `u32` (u8/u16 results are truncated by the callers), which keeps
+    /// the buffer sizes and copy path identical for all modes.
+    async fn dispatch_and_read(
+        &self,
+        uniforms: Uniforms,
+        target_width: u32,
+        target_height: u32,
+    ) -> Vec<u32> {
         let uniform_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -314,10 +351,91 @@ impl GpuInterpolator {
         receiver.await.unwrap().unwrap();
         let data = buffer_slice.get_mapped_range();
         let u32_data: &[u32] = bytemuck::cast_slice(&data);
-        let result: Vec<u8> = u32_data.iter().map(|&v| v as u8).collect();
+        let result = u32_data.to_vec();
 
         drop(data);
         staging_buffer.unmap();
         result
+    }
+
+    /// Extracts an interpolated slice on the GPU as a grayscale u8 image.
+    ///
+    /// Dispatches a compute shader that samples the volume texture along
+    /// the given `orientation` at `slice_index`, producing an image of
+    /// `target_width` × `target_height` pixels.
+    ///
+    /// * `window` — VOI window `(center, width)` in **volume-value**
+    ///   units: for signed volumes the +32768 offset must already be
+    ///   applied to `center` ([`Volume::get_image_from_axis`] does this
+    ///   for you). `Some` renders the DICOM linear window into the u8
+    ///   pixels; `None` produces the legacy full-range normalize.
+    ///
+    /// Returns the pixel data as row-major `u8` values (length
+    /// `target_width * target_height`). Callers usually go through
+    /// [`Volume::get_image_from_axis`] instead of calling this directly.
+    ///
+    /// [`Volume::get_image_from_axis`]: crate::volume::Volume::get_image_from_axis
+    pub async fn extract_slice(
+        &self,
+        slice_index: usize,
+        orientation: Orientation,
+        target_width: u32,
+        target_height: u32,
+        window: Option<(f32, f32)>,
+    ) -> Vec<u8> {
+        let (mode, window_lo, window_scale) = match window {
+            // Same transform the CPU path uses, so both windowing
+            // implementations agree by construction.
+            Some((center, width)) => {
+                let window = WindowTransform::new(center, width);
+                (MODE_WINDOWED, window.lo, window.scale)
+            }
+            None => (MODE_FULL_RANGE, 0.0, 0.0),
+        };
+        let uniforms = self.uniforms(
+            slice_index,
+            orientation,
+            target_width,
+            target_height,
+            mode,
+            window_lo,
+            window_scale,
+        );
+        let data = self
+            .dispatch_and_read(uniforms, target_width, target_height)
+            .await;
+        data.into_iter().map(|v| v as u8).collect()
+    }
+
+    /// Extracts an interpolated slice on the GPU as raw 16-bit values.
+    ///
+    /// No windowing, no normalization: the resampled volume values
+    /// themselves (for signed volumes HU + 32768, as stored in
+    /// `Volume::data`). Row-major, length `target_width *
+    /// target_height`. Callers usually go through
+    /// [`Volume::get_u16_slice_from_axis`] instead of calling this
+    /// directly.
+    ///
+    /// [`Volume::get_u16_slice_from_axis`]: crate::volume::Volume::get_u16_slice_from_axis
+    pub async fn extract_slice_u16(
+        &self,
+        slice_index: usize,
+        orientation: Orientation,
+        target_width: u32,
+        target_height: u32,
+    ) -> Vec<u16> {
+        let uniforms = self.uniforms(
+            slice_index,
+            orientation,
+            target_width,
+            target_height,
+            MODE_RAW_U16,
+            0.0,
+            0.0,
+        );
+        let data = self
+            .dispatch_and_read(uniforms, target_width, target_height)
+            .await;
+        data.into_iter().map(|v| v as u16).collect()
     }
 }

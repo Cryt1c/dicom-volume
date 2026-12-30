@@ -37,6 +37,29 @@ Milestones in context:
 - **Sagittal staging** (see below) closed the last gap: the GPU now only
   makes sense when batching many slices per submission.
 
+## Windowing
+
+Since the windowing feature, the default u8 path applies a VOI window
+(`get_image_from_axis`'s `window` parameter; `None` → the series'
+`WindowCenter`/`WindowWidth`, or full-range when none is declared). The
+window is a single affine map fused into the existing SIMD lerp/normalize
+and the GPU shader — same gathers, same passes, only the output-stage
+constants change — so the per-slice cost profile is unchanged. One sample
+run on the windowed default path (20 runs, same 267-file volume):
+coronal CPU 1743/2427/4312 µs, sagittal CPU 3597/4278/5176 µs, coronal
+GPU 3135/4493/6084 µs, sagittal GPU 3732/4750/5881 µs (min/avg/max).
+Absolute values are ~2× the historical table — machine state was not
+verified (see the AC-power caveat above) — but the relative picture is
+unchanged: the CPU path still beats a single-slice GPU dispatch on every
+orientation, and windowing costs nothing measurable on top of the lerp.
+
+One precision consequence: the GPU's f16 texture error (~2⁻¹¹ relative,
+~±16 volume units near the top of the u16 range) is *magnified* by
+narrow windows (~255/(width-1) u8 levels per unit). Full-range output
+hid it (<1 level); a 400-wide CT window shows up to ~13 levels of
+GPU-vs-CPU difference. `tests/gpu_cpu_parity.rs` bounds this window-aware
+instead of using a fixed tolerance.
+
 ## Why sagittal is slower than coronal on the CPU
 
 `Volume.data` is an `Array3<u16>` in `(z, y, x)` order, C-contiguous. The two

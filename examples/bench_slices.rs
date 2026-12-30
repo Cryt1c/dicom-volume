@@ -27,10 +27,22 @@ async fn main() {
     // Warm up both paths.
     for _ in 0..2 {
         let _ = volume
-            .get_image_from_axis(index, Orientation::Coronal, Interpolation::Linear, Some(&gpu))
+            .get_image_from_axis(
+                index,
+                Orientation::Coronal,
+                Interpolation::Linear,
+                None,
+                Some(&gpu),
+            )
             .await;
         let _ = volume
-            .get_image_from_axis(index, Orientation::Coronal, Interpolation::Linear, None)
+            .get_image_from_axis(
+                index,
+                Orientation::Coronal,
+                Interpolation::Linear,
+                None,
+                None,
+            )
             .await;
     }
 
@@ -40,13 +52,13 @@ async fn main() {
         for _ in 0..n {
             let t = web_time::Instant::now();
             let _ = volume
-                .get_image_from_axis(index, orientation, Interpolation::Linear, Some(&gpu))
+                .get_image_from_axis(index, orientation, Interpolation::Linear, None, Some(&gpu))
                 .await;
             gpu_t.push(t.elapsed().as_micros());
 
             let t = web_time::Instant::now();
             let _ = volume
-                .get_image_from_axis(index, orientation, Interpolation::Linear, None)
+                .get_image_from_axis(index, orientation, Interpolation::Linear, None, None)
                 .await;
             cpu_t.push(t.elapsed().as_micros());
         }

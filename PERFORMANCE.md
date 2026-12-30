@@ -2,9 +2,17 @@
 
 All timings below come from `cargo run --release --example bench_slices` on a
 267-file CT series (512×512 in-plane, anisotropic slice spacing), 20 runs
-after warm-up, min/avg/max in microseconds. Run-to-run variance is sizable
-(especially for the GPU path, which is dominated by fixed queue/map
-overhead), so treat the averages as approximate.
+after warm-up, min/avg/max in microseconds, **measured on AC power with an
+otherwise mostly idle machine**. Run-to-run variance is sizable (especially
+for the GPU path, which is dominated by fixed queue/map overhead), so treat
+the averages as approximate.
+
+**Comparability caveat:** these numbers are meaningless unless conditions
+match. On battery power (governor caps frequency, no turbo) all paths run
+2–3× slower and the sagittal path — memory-latency-bound — degrades the
+most; background load (browser, terminal) amplifies this further. The
+relative effect of each optimization is stable (e.g. strided vs staged
+sagittal lerp stays ~3×), only the absolute values shift.
 
 ## Improvement history
 

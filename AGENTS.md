@@ -36,6 +36,7 @@ Library crate (`cdylib` + `rlib`) plus a cargo example. No binary, no workspace.
 | `src/gpu_interpolator.rs` | `GpuInterpolator` — wgpu compute-shader interpolation |
 | `src/shaders/volume_slice_f16.wgsl` | WGSL compute shader (f16 texture samples), `include_str!`-ed by `gpu_interpolator.rs` |
 | `examples/bench_slices.rs` | CPU vs GPU timing bench, writes `result_cpu.png` / `result_gpu.png` |
+| `PERFORMANCE.md` | Benchmark history (which change bought what), why sagittal is memory-bound, optimization ideas |
 
 ### Volume data layout
 

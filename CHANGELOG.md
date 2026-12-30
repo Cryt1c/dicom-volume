@@ -52,6 +52,9 @@ Changes relative to the published [0.2.1](#021---2026-11-27).
   512×512 axial slice. Also bit-identical to the scalar path (parity test).
 - This changelog.
 
+Detailed benchmarks and the optimization roadmap live in
+[`PERFORMANCE.md`](PERFORMANCE.md).
+
 [`Volume::signed`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.signed
 [`Volume::default_window`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.default_window
 

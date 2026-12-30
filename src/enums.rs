@@ -12,7 +12,7 @@ pub enum Interpolation {
     None,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub enum SortBy {
     #[default]
     ImagePositionPatient,

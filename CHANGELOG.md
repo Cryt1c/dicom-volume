@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased] — 0.3.0
+
+Changes relative to the published [0.2.1](#021---2026-11-27).
+
+### Breaking changes
+
+- **No VOI windowing is baked into the volume anymore.** Pixel data is
+  decoded with `VoiLutOption::Identity` instead of `First`: volumes hold
+  the modality-rescaled values, and windowing is the consumer's job (e.g.
+  Cornerstone3D). The DICOM `WindowCenter`/`WindowWidth` are exposed as
+  the new [`Volume::default_window`] `(center, width)` in rescaled units
+  instead. This also fixes slice-to-slice inconsistencies caused by
+  per-file windowing, which showed up as artifacts in resampled MPR planes.
+- **`GpuInterpolator::new` no longer takes a `spacing` argument** — it was
+  stored but never used; the call is now `GpuInterpolator::new(&volume.data)`.
+- **`tokio` and `web-time` are dev-dependencies now.** The library itself
+  is executor-agnostic; consumers that used the crate's `tokio` re-export
+  implicitly must add their own `tokio` dependency.
+- **No `dicom-volume` binary target anymore.** The demo driver was removed;
+  `examples/bench_slices.rs` covers the same ground.
+
+### Added
+
+- **Signed CT support.** Series with `PixelRepresentation` = 1 (typical CT)
+  are decoded as `i32` and shifted by +32768 to fit the `u16` element type:
+  true Hounsfield units are the stored values minus 32768. The new
+  [`Volume::signed`] flag tells consumers when that offset applies.
+  Previously such series failed the `u16` decode and their slices were
+  silently dropped.
+- [`Volume::default_window`]: the default VOI window `(center, width)` from
+  `WindowCenter`/`WindowWidth`, in rescaled units (HU for CT), usable
+  directly (plus the +32768 offset when `signed`). `None` when the series
+  declares no window.
+- Unit tests for the loader, using in-memory synthetic DICOM objects
+  (signed decode, modality rescale, clamping, window extraction).
+- SIMD (`wide::f32x8`) CPU interpolation: Coronal/Sagittal slices rendered
+  with a vectorized row lerp instead of per-pixel scalar code. Output is
+  bit-identical to the previous scalar path (verified by a parity test).
+  Benchmarks (`examples/bench_slices`, release, 267-file CT series, avg of
+  20 runs, Ryzen-class desktop): Coronal 13.4 ms → 2.9 ms (~4.6×), Sagittal
+  21.9 ms → 9.6 ms (~2.3×, source rows are stride-discontiguous there).
+  Sagittal CPU now lands roughly at GPU speed.
+- This changelog.
+
+[`Volume::signed`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.signed
+[`Volume::default_window`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.default_window
+
+## [0.2.1] - 2026-11-27
+
+Maintenance release of the GPU version.
+
+## [0.2.0] - 2026-11-27
+
+- GPU slice interpolation via wgpu: `GpuInterpolator` uploads the volume
+  once as a 3D texture and extracts interpolated slices with a compute
+  shader.
+- `Volume::data` changed from `Array3<f32>` to `Array3<u16>`.
+- `Volume::get_image_from_axis` became `async` and selects the backend via
+  an `Option<&GpuInterpolator>` argument.
+- `Interpolation::Bilinear(Processor)` replaced by `Interpolation::Linear`.
+- Batched extraction: `Volume::get_images_from_axis` /
+  `GpuInterpolator::extract_slices` amortize the GPU round-trip.
+- Parallel volume loading with rayon.
+
+## [0.1.3] and earlier
+
+See the [GitHub releases](https://github.com/Cryt1c/dicom-volume/releases).

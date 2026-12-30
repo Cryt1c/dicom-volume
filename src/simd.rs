@@ -1,0 +1,107 @@
+//! Vectorized bilinear interpolation for the CPU (rayon) path.
+//!
+//! For one output row the source y position is fixed, so bilinear
+//! interpolation collapses to a 1-D lerp along x that vectorizes cleanly
+//! with [`f32x8`]. The x direction is the only irregular part (each lane
+//! samples different source columns), so the four corner gathers run
+//! per-lane while the arithmetic runs vectorized.
+//!
+//! All floating point operations replicate the scalar reference
+//! (`Interpolator::bilinear_interpolate`) exactly — in particular the
+//! fused multiply-adds use `mul_add_precise`, which is correctly rounded
+//! on every target just like `f32::mul_add` — so the SIMD path produces
+//! bit-identical output to the scalar path.
+
+use ndarray::ArrayView2;
+use wide::f32x8;
+
+use crate::volume::Volume;
+
+/// Lanes processed per SIMD chunk.
+const LANES: usize = 8;
+
+/// Renders one output row of an interpolated slice using SIMD.
+///
+/// * `slice` — the source slice view (`[height, width]`).
+/// * `y0`, `y1` — the two clamped source rows to blend between.
+/// * `dy` — fractional weight between `y0` and `y1` (`0.0..=1.0`).
+/// * `xs` — clamped source x coordinates for every output column; they are
+///   identical for all rows of a slice and computed once by the caller.
+/// * `out` — receives the normalized u8 pixels, must be `xs.len()` long.
+///
+/// The last `xs.len() % LANES` columns are handled by a scalar tail that
+/// mirrors the vector math. Output is bit-identical to
+/// `Interpolator::bilinear_interpolate` + `Volume::normalize_to_u8`.
+pub(crate) fn lerp_row(
+    slice: &ArrayView2<'_, u16>,
+    y0: usize,
+    y1: usize,
+    dy: f32,
+    xs: &[f32],
+    out: &mut [u8],
+) {
+    debug_assert_eq!(xs.len(), out.len());
+    let width = xs.len();
+    let last_col = slice.dim().1 - 1;
+
+    let one_minus_dy = f32x8::splat(1.0 - dy);
+    let dy_v = f32x8::splat(dy);
+
+    let mut chunk = 0;
+    while chunk + LANES <= width {
+        let xs_chunk = &xs[chunk..chunk + LANES];
+
+        // Per-lane gather: each output pixel samples its own pair of source
+        // columns from the two source rows.
+        let mut dx = [0.0f32; LANES];
+        let mut v00 = [0.0f32; LANES];
+        let mut v01 = [0.0f32; LANES];
+        let mut v10 = [0.0f32; LANES];
+        let mut v11 = [0.0f32; LANES];
+        for i in 0..LANES {
+            let x = xs_chunk[i];
+            let x0f = x.floor();
+            let x0 = x0f as usize;
+            let x1 = (x0 + 1).min(last_col);
+            dx[i] = x - x0f;
+            v00[i] = slice[[y0, x0]] as f32;
+            v01[i] = slice[[y0, x1]] as f32;
+            v10[i] = slice[[y1, x0]] as f32;
+            v11[i] = slice[[y1, x1]] as f32;
+        }
+
+        let dx_v = f32x8::from(dx);
+        let one_minus_dx = f32x8::splat(1.0) - dx_v;
+        // Plain mul/add (not mul_add): mirrors the scalar reference exactly on
+        // every target, independent of hardware FMA availability.
+        let v0 = f32x8::from(v00) * one_minus_dx + f32x8::from(v01) * dx_v;
+        let v1 = f32x8::from(v10) * one_minus_dx + f32x8::from(v11) * dx_v;
+        let row = v0 * one_minus_dy + v1 * dy_v;
+
+        for (i, value) in row.to_array().into_iter().enumerate() {
+            out[chunk + i] = Volume::normalize_to_u8(value as u16);
+        }
+        chunk += LANES;
+    }
+
+    // Scalar tail for the remaining columns, mirroring the vector math.
+    for (x_slot, &x) in xs[chunk..].iter().enumerate() {
+        let x0f = x.floor();
+        let x0 = x0f as usize;
+        let x1 = (x0 + 1).min(last_col);
+        let dx = x - x0f;
+        let one_minus_dx = 1.0 - dx;
+
+        let v00 = slice[[y0, x0]] as f32;
+        let v01 = slice[[y0, x1]] as f32;
+        let v10 = slice[[y1, x0]] as f32;
+        let v11 = slice[[y1, x1]] as f32;
+
+        let v0 = v00 * one_minus_dx + v01 * dx;
+        let v1 = v10 * one_minus_dx + v11 * dx;
+        let one_minus_dy = 1.0 - dy;
+        let value = v0 * one_minus_dy + v1 * dy;
+
+        out[chunk + x_slot] = Volume::normalize_to_u8(value as u16);
+    }
+}

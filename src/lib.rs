@@ -26,7 +26,6 @@
 //!
 //! # Roadmap
 //!
-//!  - GPU processor for interpolation using WGPU and compute shaders
 //!  - Trilinear interpolation
 //!  - Cubic interpolation
 //!  - Caching of images
@@ -40,18 +39,22 @@
 //! Sagittal axis.
 //!
 //! ```no_run
-//! # use dicom_volume::{VolumeLoader, Orientation, Interpolation, Processor, SortBy};
+//! # use dicom_volume::{volume_loader::VolumeLoader, enums::{Orientation, Interpolation, SortBy}};
 //! # use std::path::PathBuf;
+//! # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
 //! let volume = VolumeLoader::load_from_directory(&PathBuf::from("dicom"), SortBy::InstanceNumber)
 //!     .expect("should have loaded files from directory");
 //! let image = volume
 //!     .get_image_from_axis(
 //!         volume.dim().2 / 2,
 //!         Orientation::Sagittal,
-//!         Interpolation::Bilinear(Processor::CPU),
+//!         Interpolation::Linear,
+//!         None,
 //!     )
+//!     .await
 //!     .expect("should have returned image at center of volume");
 //! image.save("result.png");
+//! # })
 //! ```
 //!
 //! [`FileDicomObject<InMemDicomObject>`]: https://docs.rs/dicom-object/latest/dicom_object/struct.FileDicomObject.html
@@ -59,5 +62,6 @@
 pub mod enums;
 pub mod gpu_interpolator;
 mod interpolator;
+mod simd;
 pub mod volume;
 pub mod volume_loader;

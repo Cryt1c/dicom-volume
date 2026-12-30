@@ -5,20 +5,38 @@ use wgpu::{PollType, util::DeviceExt};
 
 use crate::enums::Orientation;
 
+/// GPU slice interpolation using a wgpu compute shader.
+///
+/// The volume is uploaded once as a 3D `R16Float` texture with a
+/// linear-filtering sampler; extracting a slice then samples that texture
+/// on the GPU, which gives hardware-accelerated bilinear interpolation.
+///
+/// The value range is normalized to `[0, 1]` on upload (`value / 65535`),
+/// so the extracted pixels are grayscale `u8` in `[0, 255]` — matching the
+/// CPU path. Signed CT volumes (see [`Volume::signed`]) are shifted, not
+/// rescaled, so the normalization applies unchanged.
+///
+/// [`Volume::signed`]: crate::volume::Volume::signed
 pub struct GpuInterpolator {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    volume_texture: wgpu::Texture,
     volume_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     dimensions: (u32, u32, u32), // (depth, height, width)
-    spacing: (f32, f32, f32),
 }
 
 impl GpuInterpolator {
-    pub async fn new(volume_data: &Array3<u16>, spacing: (f32, f32, f32)) -> Self {
+    /// Initializes the GPU pipeline and uploads the volume.
+    ///
+    /// Requests a wgpu adapter/device/queue, converts the volume to `f16`
+    /// and uploads it as a 3D texture, and builds the compute pipeline.
+    /// Call once per volume and reuse the interpolator for every slice.
+    ///
+    /// This is an async function; it must be polled from an async runtime
+    /// or executor (the crate itself is executor-agnostic).
+    pub async fn new(volume_data: &Array3<u16>) -> Self {
         let (depth, height, width) = volume_data.dim();
         let (depth, height, width) = (depth as u32, height as u32, width as u32);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -168,14 +186,23 @@ impl GpuInterpolator {
             queue,
             pipeline,
             bind_group_layout,
-            volume_texture,
             volume_view,
             sampler,
             dimensions: (depth, height, width),
-            spacing,
         }
     }
 
+    /// Extracts an interpolated slice on the GPU.
+    ///
+    /// Dispatches a compute shader that samples the volume texture along
+    /// the given `orientation` at `slice_index`, producing a grayscale
+    /// image of `target_width` × `target_height` pixels.
+    ///
+    /// Returns the pixel data as row-major `u8` values in `[0, 255]`
+    /// (length `target_width * target_height`). Callers usually go through
+    /// [`Volume::get_image_from_axis`] instead of calling this directly.
+    ///
+    /// [`Volume::get_image_from_axis`]: crate::volume::Volume::get_image_from_axis
     pub async fn extract_slice(
         &self,
         slice_index: usize,
@@ -260,8 +287,8 @@ impl GpuInterpolator {
             compute_pass.set_pipeline(&self.pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[]);
             let workgroup_size = 8;
-            let dispatch_x = (target_width + workgroup_size - 1) / workgroup_size;
-            let dispatch_y = (target_height + workgroup_size - 1) / workgroup_size;
+            let dispatch_x = target_width.div_ceil(workgroup_size);
+            let dispatch_y = target_height.div_ceil(workgroup_size);
             compute_pass.dispatch_workgroups(dispatch_x, dispatch_y, 1);
         }
         encoder.copy_buffer_to_buffer(

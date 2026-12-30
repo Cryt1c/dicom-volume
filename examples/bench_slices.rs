@@ -16,9 +16,9 @@ fn stats(mut v: Vec<u128>) -> (u128, u128, u128) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let volume = VolumeLoader::load_from_directory(&PathBuf::from("dicom"), SortBy::InstanceNumber)
+    let volume = VolumeLoader::load_from_directory(PathBuf::from("dicom"), SortBy::InstanceNumber)
         .expect("load");
-    let gpu = GpuInterpolator::new(&volume.data, volume.spacing).await;
+    let gpu = GpuInterpolator::new(&volume.data).await;
 
     let (_, _, w) = volume.dim();
     let index = w / 2;

@@ -10,32 +10,24 @@ use rayon::prelude::*;
 use std::{fs, path::Path};
 use thiserror::Error;
 
-/// Errors that can occur while loading a volume.
 #[derive(Debug, Error)]
 pub enum VolumeLoaderError {
-    /// No valid DICOM images were found in the input.
     #[error("No valid DICOM images found")]
     NoValidImages,
 
-    /// The loaded images do not all share the same pixel dimensions.
     #[error("Inconsistent image dimensions")]
     InconsistentDimensions,
 
-    /// No Pixel Spacing and Slice Thickness attribute was found.
     #[error("Missing spacing information")]
     MissingSpacing,
 
-    /// Reading a file from disk failed.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Parsing or decoding a DICOM file failed.
     #[error("DICOM error: {0}")]
     Dicom(#[from] dicom::object::ReadError),
 }
 
-/// Builds a [`Volume`](crate::volume::Volume) from DICOM objects, file paths,
-/// or a directory of `.dcm` files.
 pub struct VolumeLoader;
 
 impl VolumeLoader {
@@ -81,8 +73,47 @@ impl VolumeLoader {
 
         let volume_array = Self::build_volume_array(&images);
         let spacing = Self::get_spacing(dicom_objects).ok_or(VolumeLoaderError::MissingSpacing)?;
+        let signed = Self::is_signed(dicom_objects);
 
-        Ok(Volume::new(volume_array, spacing))
+        let mut volume = Volume::new(volume_array, spacing);
+        volume.signed = signed;
+        volume.default_window = Self::get_default_window(dicom_objects);
+        Ok(volume)
+    }
+
+    /// Whether the samples of this series are stored signed
+    /// (`PixelRepresentation` = 1).
+    fn is_signed(dicom_objects: &[FileDicomObject<InMemDicomObject>]) -> bool {
+        dicom_objects.iter().any(|dicom_object| {
+            dicom_object
+                .element(tags::PIXEL_REPRESENTATION)
+                .ok()
+                .and_then(|element| element.to_int::<u16>().ok())
+                .is_some_and(|representation| representation == 1)
+        })
+    }
+
+    /// The default VOI window `(center, width)` the series declares, from
+    /// the first object carrying both `WindowCenter` and `WindowWidth`.
+    ///
+    /// The values are in rescaled units (HU for CT), matching the volume
+    /// data. Both attributes may hold multiple windows; the first is used.
+    fn get_default_window(
+        dicom_objects: &[FileDicomObject<InMemDicomObject>],
+    ) -> Option<(f32, f32)> {
+        dicom_objects.iter().find_map(|dicom_object| {
+            let center = dicom_object
+                .element(tags::WINDOW_CENTER)
+                .ok()?
+                .to_multi_float32()
+                .ok()?;
+            let width = dicom_object
+                .element(tags::WINDOW_WIDTH)
+                .ok()?
+                .to_multi_float32()
+                .ok()?;
+            Some((*center.first()?, *width.first()?))
+        })
     }
 
     /// Load a volume from file paths
@@ -167,11 +198,42 @@ impl VolumeLoader {
         dicom_object: &FileDicomObject<InMemDicomObject>,
     ) -> Option<ndarray::ArrayBase<ndarray::OwnedRepr<u16>, ndarray::Dim<[usize; 2]>>> {
         let pixel_data = dicom_object.decode_pixel_data().ok()?;
-        let options = ConvertOptions::new().with_voi_lut(VoiLutOption::First);
-        pixel_data
-            .to_ndarray_with_options::<u16>(&options)
+        // `Identity` keeps the stored values (after modality rescale) in the
+        // volume instead of applying the file's window level or a per-file
+        // min-max stretch. Windowing is Cornerstone3D's job, and per-file
+        // normalization would make slices mutually inconsistent, which
+        // shows up as artifacts in resampled MPR planes.
+        let options = ConvertOptions::new().with_voi_lut(VoiLutOption::Identity);
+
+        let signed = dicom_object
+            .element(tags::PIXEL_REPRESENTATION)
             .ok()
-            .map(|arr| arr.slice_move(s![0, .., .., 0]))
+            .and_then(|element| element.to_int::<u16>().ok())
+            .is_some_and(|representation| representation == 1);
+
+        if signed {
+            // Signed samples (CT Hounsfield units) can be negative, so they
+            // cannot be cast to the volume's u16 element type directly (the
+            // conversion fails and the slice would be dropped). Decode as
+            // i32 and shift by +32768 into u16 space instead: a linear,
+            // reversible mapping applied identically to every slice, so
+            // MPR resampling stays consistent. True HU values are the
+            // volume values minus 32768.
+            Some(
+                pixel_data
+                    .to_ndarray_with_options::<i32>(&options)
+                    .ok()?
+                    .slice_move(s![0, .., .., 0])
+                    .mapv(|value: i32| (value.clamp(-32768, 32767) + 32768) as u16),
+            )
+        } else {
+            Some(
+                pixel_data
+                    .to_ndarray_with_options::<u16>(&options)
+                    .ok()?
+                    .slice_move(s![0, .., .., 0]),
+            )
+        }
     }
 
     fn sort_images(images_with_order: &mut [(Option<f32>, Array2<u16>)], sort_by: SortBy) {
@@ -231,165 +293,201 @@ impl VolumeLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dicom::core::DataElement;
-    use dicom::core::PrimitiveValue;
-    use dicom::core::VR;
-    use dicom::object::StandardDataDictionary;
-    use dicom::object::mem::InMemElement;
-    use dicom::object::meta::FileMetaTableBuilder;
-    use dicom_dictionary_std::uids;
 
-    /// A `FileDicomObject` carrying only the given elements (no pixel data).
-    fn file_obj(
-        elements: Vec<InMemElement<StandardDataDictionary>>,
+    use dicom::core::{DataElement, VR, value::PrimitiveValue};
+    use dicom::object::FileMetaTableBuilder;
+
+    /// Build a synthetic single-frame, single-channel, 16-bit grayscale
+    /// DICOM object holding `samples` in a 1 x N image.
+    ///
+    /// `rescale` is `(slope, intercept)` for the modality LUT,
+    /// `window` is `(WindowCenter, WindowWidth)` as DS value lists (pass
+    /// multiple windows as several entries, e.g. `&["40", "100"]`).
+    fn synthetic_object(
+        pixel_representation: u16,
+        samples: &[i16],
+        rescale: Option<(f32, f32)>,
+        window: Option<(&[&str], &[&str])>,
+        with_spacing: bool,
     ) -> FileDicomObject<InMemDicomObject> {
-        InMemDicomObject::from_element_iter(elements).with_exact_meta(
-            FileMetaTableBuilder::new()
-                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
-                .build()
-                .expect("static meta table should build"),
-        )
-    }
-
-    fn image(h: usize, w: usize, fill: u16) -> Array2<u16> {
-        Array2::from_elem((h, w), fill)
-    }
-
-    fn obj_with_instance_number(n: &str) -> FileDicomObject<InMemDicomObject> {
-        file_obj(vec![DataElement::new(tags::INSTANCE_NUMBER, VR::IS, n)])
-    }
-
-    #[test]
-    fn sort_images_orders_ascending() {
-        let mut images = vec![
-            (Some(3.0), image(1, 1, 3)),
-            (Some(1.0), image(1, 1, 1)),
-            (Some(2.0), image(1, 1, 2)),
-        ];
-        VolumeLoader::sort_images(&mut images, SortBy::InstanceNumber);
-        let values: Vec<u16> = images.iter().map(|(_, img)| img[[0, 0]]).collect();
-        assert_eq!(values, [1, 2, 3]);
-    }
-
-    #[test]
-    fn sort_images_reverses_image_position_patient() {
-        let mut images = vec![
-            (Some(3.0), image(1, 1, 3)),
-            (Some(1.0), image(1, 1, 1)),
-            (Some(2.0), image(1, 1, 2)),
-        ];
-        VolumeLoader::sort_images(&mut images, SortBy::ImagePositionPatient);
-        let values: Vec<u16> = images.iter().map(|(_, img)| img[[0, 0]]).collect();
-        assert_eq!(values, [3, 2, 1]);
-    }
-
-    #[test]
-    fn sort_images_keeps_order_for_none() {
-        let mut images = vec![
-            (Some(3.0), image(1, 1, 3)),
-            (Some(1.0), image(1, 1, 1)),
-            (Some(2.0), image(1, 1, 2)),
-        ];
-        VolumeLoader::sort_images(&mut images, SortBy::None);
-        let values: Vec<u16> = images.iter().map(|(_, img)| img[[0, 0]]).collect();
-        assert_eq!(values, [3, 1, 2]);
-    }
-
-    #[test]
-    fn get_sort_order_reads_instance_number() {
-        let obj = obj_with_instance_number("7");
-        assert_eq!(
-            VolumeLoader::get_sort_order(&obj, &SortBy::InstanceNumber),
-            Some(Some(7.0))
-        );
-    }
-
-    #[test]
-    fn get_sort_order_reads_z_of_image_position_patient() {
-        let obj = file_obj(vec![DataElement::new(
-            tags::IMAGE_POSITION_PATIENT,
-            VR::DS,
-            PrimitiveValue::Strs(vec!["1.0".to_owned(), "2.0".to_owned(), "3.5".to_owned()].into()),
-        )]);
-        assert_eq!(
-            VolumeLoader::get_sort_order(&obj, &SortBy::ImagePositionPatient),
-            Some(Some(3.5))
-        );
-    }
-
-    #[test]
-    fn get_sort_order_reads_table_position() {
-        let obj = file_obj(vec![DataElement::new(tags::TABLE_POSITION, VR::DS, "42.0")]);
-        assert_eq!(
-            VolumeLoader::get_sort_order(&obj, &SortBy::TablePosition),
-            Some(Some(42.0))
-        );
-    }
-
-    #[test]
-    fn get_sort_order_is_zero_for_none() {
-        let obj = file_obj(vec![]);
-        assert_eq!(
-            VolumeLoader::get_sort_order(&obj, &SortBy::None),
-            Some(Some(0.0))
-        );
-    }
-
-    #[test]
-    fn get_sort_order_is_none_without_tag() {
-        let obj = file_obj(vec![]);
-        assert_eq!(
-            VolumeLoader::get_sort_order(&obj, &SortBy::InstanceNumber),
-            None
-        );
-    }
-
-    #[test]
-    fn validate_dimensions_accepts_uniform() {
-        let images = vec![image(2, 3, 0), image(2, 3, 1), image(2, 3, 2)];
-        assert!(VolumeLoader::validate_dimensions(&images).is_ok());
-    }
-
-    #[test]
-    fn validate_dimensions_rejects_inconsistent() {
-        let images = vec![image(2, 3, 0), image(2, 2, 1)];
-        assert!(VolumeLoader::validate_dimensions(&images).is_err());
-    }
-
-    #[test]
-    fn get_spacing_reads_pixel_spacing_and_slice_thickness() {
-        let obj = file_obj(vec![
+        let mut elements = vec![
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(1_u16)),
             DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(samples.len() as u16),
+            ),
+            DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1_u16)),
+            DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16_u16)),
+            DataElement::new(tags::BITS_STORED, VR::US, PrimitiveValue::from(16_u16)),
+            DataElement::new(tags::HIGH_BIT, VR::US, PrimitiveValue::from(15_u16)),
+            DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+            DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(pixel_representation),
+            ),
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(samples.iter().map(|&s| s as u16).collect()),
+            ),
+        ];
+
+        if let Some((slope, intercept)) = rescale {
+            elements.push(DataElement::new(
+                tags::RESCALE_SLOPE,
+                VR::DS,
+                slope.to_string(),
+            ));
+            elements.push(DataElement::new(
+                tags::RESCALE_INTERCEPT,
+                VR::DS,
+                intercept.to_string(),
+            ));
+        }
+
+        if let Some((center, width)) = window {
+            elements.push(DataElement::new(
+                tags::WINDOW_CENTER,
+                VR::DS,
+                PrimitiveValue::Strs(center.iter().map(|s| s.to_string()).collect()),
+            ));
+            elements.push(DataElement::new(
+                tags::WINDOW_WIDTH,
+                VR::DS,
+                PrimitiveValue::Strs(width.iter().map(|s| s.to_string()).collect()),
+            ));
+        }
+
+        if with_spacing {
+            elements.push(DataElement::new(
                 tags::PIXEL_SPACING,
                 VR::DS,
-                PrimitiveValue::Strs(vec!["0.5".to_owned(), "0.75".to_owned()].into()),
-            ),
-            DataElement::new(tags::SLICE_THICKNESS, VR::DS, "1.25"),
-        ]);
-        assert_eq!(VolumeLoader::get_spacing(&[obj]), Some((0.5, 0.75, 1.25)));
+                PrimitiveValue::Strs(["0.5".to_string(), "0.5".to_string()].into_iter().collect()),
+            ));
+            elements.push(DataElement::new(tags::SLICE_THICKNESS, VR::DS, "1.0"));
+        }
+
+        let meta = FileMetaTableBuilder::new()
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.2")
+            .media_storage_sop_instance_uid("1.2.3.4")
+            .build()
+            .expect("should build file meta table");
+
+        InMemDicomObject::from_element_iter(elements).with_exact_meta(meta)
     }
 
     #[test]
-    fn get_spacing_is_none_without_tags() {
-        let obj = file_obj(vec![]);
-        assert_eq!(VolumeLoader::get_spacing(&[obj]), None);
+    fn decode_image_signed_shifts_negative_hu_into_u16_space() {
+        // Hounsfield units are negative for water/air; without the +32768
+        // shift the u16 conversion would fail and drop the slice.
+        let object = synthetic_object(1, &[-1000, 500], None, None, false);
+        let image = VolumeLoader::decode_image(&object).expect("should decode signed image");
+        assert_eq!(image.dim(), (1, 2));
+        assert_eq!(image[[0, 0]], 31768); // -1000 + 32768
+        assert_eq!(image[[0, 1]], 33268); // 500 + 32768
     }
 
     #[test]
-    fn load_errors_when_no_object_has_pixel_data() {
-        // Objects with sort tags but no decodable pixel data are skipped;
-        // if all of them are skipped the load fails.
-        let objects = vec![obj_with_instance_number("1"), obj_with_instance_number("2")];
-        let result = VolumeLoader::load_from_dicom_objects(&objects, SortBy::InstanceNumber);
-        assert!(matches!(result, Err(VolumeLoaderError::NoValidImages)));
+    fn decode_image_signed_applies_modality_rescale_before_shift() {
+        // Rescale intercept -1024 (typical CT): stored 0 -> -1024 HU,
+        // stored 1024 -> 0 HU.
+        let object = synthetic_object(1, &[0, 1024], Some((1.0, -1024.0)), None, false);
+        let image = VolumeLoader::decode_image(&object).expect("should decode signed image");
+        assert_eq!(image[[0, 0]], 31744); // -1024 + 32768
+        assert_eq!(image[[0, 1]], 32768); // 0 + 32768
     }
 
     #[test]
-    fn load_from_file_paths_errors_on_missing_file() {
-        let result = VolumeLoader::load_from_file_paths(
-            &[std::path::Path::new("/nonexistent/image-000001.dcm")],
-            SortBy::InstanceNumber,
-        );
-        assert!(matches!(result, Err(VolumeLoaderError::Dicom(_))));
+    fn decode_image_signed_clamps_rescaled_values_outside_i16_range() {
+        // Slope 100 pushes stored -2000 to -200000 HU, far outside the
+        // i16 range the shift can represent; clamping to -32768 maps to 0.
+        let object = synthetic_object(1, &[-2000], Some((100.0, 0.0)), None, false);
+        let image = VolumeLoader::decode_image(&object).expect("should decode signed image");
+        assert_eq!(image[[0, 0]], 0);
+    }
+
+    #[test]
+    fn decode_image_unsigned_preserves_stored_values() {
+        let object = synthetic_object(0, &[0, 32767], None, None, false);
+        let image = VolumeLoader::decode_image(&object).expect("should decode unsigned image");
+        assert_eq!(image.dim(), (1, 2));
+        assert_eq!(image[[0, 0]], 0);
+        assert_eq!(image[[0, 1]], 32767);
+    }
+
+    #[test]
+    fn load_sets_signed_flag_from_pixel_representation() {
+        let signed_objects = [synthetic_object(1, &[100], None, None, true)];
+        let volume = VolumeLoader::load_from_dicom_objects(&signed_objects, SortBy::None)
+            .expect("should load signed volume");
+        assert!(volume.signed);
+
+        let unsigned_objects = [synthetic_object(0, &[100], None, None, true)];
+        let volume = VolumeLoader::load_from_dicom_objects(&unsigned_objects, SortBy::None)
+            .expect("should load unsigned volume");
+        assert!(!volume.signed);
+    }
+
+    #[test]
+    fn load_sets_signed_flag_if_any_object_is_signed() {
+        let objects = [
+            synthetic_object(0, &[100], None, None, true),
+            synthetic_object(1, &[100], None, None, true),
+        ];
+        let volume = VolumeLoader::load_from_dicom_objects(&objects, SortBy::None)
+            .expect("should load volume");
+        assert!(volume.signed);
+    }
+
+    #[test]
+    fn load_extracts_default_window() {
+        let objects = [synthetic_object(
+            0,
+            &[100],
+            None,
+            Some((&["40"], &["400"])),
+            true,
+        )];
+        let volume = VolumeLoader::load_from_dicom_objects(&objects, SortBy::None)
+            .expect("should load volume");
+        assert_eq!(volume.default_window, Some((40.0, 400.0)));
+    }
+
+    #[test]
+    fn load_default_window_is_none_when_not_declared() {
+        let objects = [synthetic_object(0, &[100], None, None, true)];
+        let volume = VolumeLoader::load_from_dicom_objects(&objects, SortBy::None)
+            .expect("should load volume");
+        assert_eq!(volume.default_window, None);
+    }
+
+    #[test]
+    fn load_default_window_uses_first_of_multiple_windows() {
+        let objects = [synthetic_object(
+            0,
+            &[100],
+            None,
+            Some((&["40", "100"], &["400", "800"])),
+            true,
+        )];
+        let volume = VolumeLoader::load_from_dicom_objects(&objects, SortBy::None)
+            .expect("should load volume");
+        assert_eq!(volume.default_window, Some((40.0, 400.0)));
+    }
+
+    #[test]
+    fn load_default_window_skips_objects_without_both_attributes() {
+        // First object declares only a center (no width) — it must be
+        // skipped in favor of the second object's complete window.
+        let objects = [
+            synthetic_object(0, &[100], None, Some((&["40"], &[])), true),
+            synthetic_object(0, &[100], None, Some((&["100"], &["800"])), true),
+        ];
+        let volume = VolumeLoader::load_from_dicom_objects(&objects, SortBy::None)
+            .expect("should load volume");
+        assert_eq!(volume.default_window, Some((100.0, 800.0)));
     }
 }

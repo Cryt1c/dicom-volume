@@ -1,6 +1,6 @@
 [package]
 name = "dicom-volume"
-version = "0.2.1"
+version = "0.3.0"
 authors = ["David Peherstorfer"]
 edition = "2024"
 description = "A high-level API for handling multiple DICOM files as volumes"
@@ -20,18 +20,14 @@ bytemuck = "1.24.0"
 dicom = { version = "0.9.0", features = ["ndarray"] }
 dicom-dictionary-std = "0.9.0"
 futures = "0.3.31"
-half = "2.7.1"
+half = { version = "2.7.1", features = ["bytemuck"] }
 image = "0.25.8"
 ndarray = { version = "0.16.1", features = ["rayon"] }
 rayon = "1.11.0"
 thiserror = "2.0.17"
-tokio = { version = "1.48.0", features = ["rt", "macros"] }
-web-time = "1.1.0"
+wide = "1.8"
 wgpu = "27.0.1"
 
 [dev-dependencies]
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-
-[[bench]]
-name = "slices"
-harness = false
+tokio = { version = "1.48.0", features = ["rt", "macros"] }
+web-time = "1.1.0"

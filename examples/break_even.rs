@@ -34,9 +34,9 @@ fn main() {
         .expect("failed to build tokio runtime");
     let volume = VolumeLoader::load_from_directory(PathBuf::from("dicom"), SortBy::InstanceNumber)
         .expect("should have loaded files from directory");
-    let mut gpu = runtime
-        .block_on(GpuInterpolator::try_new(&volume.data, volume.spacing))
-        .expect("no GPU adapter supporting 16-bit normalized textures");
+    let gpu = runtime
+        .block_on(GpuInterpolator::try_new(&volume.data))
+        .expect("no GPU adapter supporting 16-bit float textures");
 
     let max_index = volume.dim().1;
     println!(
@@ -54,12 +54,14 @@ fn main() {
             Orientation::Coronal,
             Interpolation::Linear,
             None,
+            None,
         ));
         runtime.block_on(volume.get_images_from_axis(
             &warmup,
             Orientation::Coronal,
             Interpolation::Linear,
-            Some(&mut gpu),
+            None,
+            Some(&gpu),
         ));
     }
 
@@ -95,6 +97,7 @@ fn main() {
                 Orientation::Coronal,
                 Interpolation::Linear,
                 None,
+                None,
             ));
             cpu_times.push(start.elapsed().as_secs_f64() * 1000.0);
             std::hint::black_box(cpu);
@@ -104,7 +107,8 @@ fn main() {
                 &indices,
                 Orientation::Coronal,
                 Interpolation::Linear,
-                Some(&mut gpu),
+                None,
+                Some(&gpu),
             ));
             gpu_times.push(start.elapsed().as_secs_f64() * 1000.0);
             std::hint::black_box(gpu_result);

@@ -6,13 +6,13 @@ struct Uniforms {
     volume_width: u32,
     volume_height: u32,
     volume_depth: u32,
-    // Word offset of this slice inside the shared output buffer.
-    output_offset: u32,
-    // Output row stride in words; every word holds four pixels.
-    output_stride: u32,
-    _padding0: u32,
-    _padding1: u32,
-    _padding2: u32,
+    mode: u32,
+    window_lo: f32,
+    window_scale: f32,
+    /// Element offset of this slice's region in `output_data`; nonzero when
+    /// several slices are dispatched in one batch.
+    output_base: u32,
+    _padding: u32,
 }
 
 @group(0) @binding(0) var volume_texture: texture_3d<f32>;
@@ -50,25 +50,34 @@ fn get_uvw_coords(x: u32, y: u32) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    // Each invocation packs four horizontally adjacent pixels into one word.
-    let word_x = global_id.x;
+    let x = global_id.x;
     let y = global_id.y;
-    let x0 = word_x * 4u;
-
-    if (x0 >= uniforms.output_width || y >= uniforms.output_height) {
+    
+    if (x >= uniforms.output_width || y >= uniforms.output_height) {
         return;
     }
-
-    var packed: u32 = 0u;
-    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
-        let x = x0 + i;
-        if (x < uniforms.output_width) {
-            let uvw = get_uvw_coords(x, y);
-            let sampled_value = sample_dicom_value(uvw);
-            let u8_value = u32(clamp(sampled_value * 255.0, 0.0, 255.0));
-            packed = packed | (u8_value << (i * 8u));
-        }
+    
+    let uvw = get_uvw_coords(x, y);
+    let sampled_value = sample_dicom_value(uvw);
+    
+    // Output modes (must match the MODE_* constants in gpu_interpolator.rs).
+    // The texture is normalized to [0, 1] on upload, so scale back to
+    // volume values first for everything but the legacy mode.
+    //   0 — full-range u8 (v / 65535 * 255)
+    //   1 — windowed u8: DICOM linear VOI window,
+    //       clamp((v - window_lo) * window_scale, 0, 255)
+    //   2 — raw u16: the resampled value itself
+    var out_value: u32;
+    if (uniforms.mode == 2u) {
+        let value = clamp(sampled_value * 65535.0, 0.0, 65535.0);
+        out_value = u32(round(value));
+    } else if (uniforms.mode == 1u) {
+        let value = sampled_value * 65535.0;
+        let windowed = clamp((value - uniforms.window_lo) * uniforms.window_scale, 0.0, 255.0);
+        out_value = u32(windowed);
+    } else {
+        out_value = u32(clamp(sampled_value * 255.0, 0.0, 255.0));
     }
-
-    output_data[uniforms.output_offset + y * uniforms.output_stride + word_x] = packed;
+    
+    output_data[uniforms.output_base + y * uniforms.output_width + x] = out_value;
 }

@@ -23,6 +23,7 @@ fn main() {
         Orientation::Coronal,
         Interpolation::Linear,
         None,
+        None,
     ));
     println!(
         "cpu cold single slice: {:.2} ms",
@@ -31,9 +32,9 @@ fn main() {
     std::hint::black_box(cpu);
 
     let start = web_time::Instant::now();
-    let mut gpu = runtime
-        .block_on(GpuInterpolator::try_new(&volume.data, volume.spacing))
-        .expect("no GPU adapter supporting 16-bit normalized textures");
+    let gpu = runtime
+        .block_on(GpuInterpolator::try_new(&volume.data))
+        .expect("no GPU adapter supporting 16-bit float textures");
     println!(
         "gpu upload (try_new): {:.2} ms",
         start.elapsed().as_secs_f64() * 1000.0
@@ -46,7 +47,8 @@ fn main() {
             &[256],
             Orientation::Coronal,
             Interpolation::Linear,
-            Some(&mut gpu),
+            None,
+            Some(&gpu),
         ));
         timings.push(start.elapsed().as_secs_f64() * 1000.0);
         std::hint::black_box(result);
@@ -59,7 +61,8 @@ fn main() {
         &indices,
         Orientation::Coronal,
         Interpolation::Linear,
-        Some(&mut gpu),
+        None,
+        Some(&gpu),
     ));
     println!(
         "gpu 512 slices after warmup: {:.2} ms ({:.2} ms/slice)",

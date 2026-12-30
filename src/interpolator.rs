@@ -20,6 +20,12 @@ impl Interpolator {
     }
 
     #[inline]
+    /// Scalar bilinear interpolation reference.
+    ///
+    /// The production CPU path is the SIMD implementation in `simd.rs`, which
+    /// is verified bit-exact against this function; this also remains the
+    /// fallback for any lane math shared with the vectorized tail.
+    #[allow(dead_code)]
     pub(crate) fn bilinear_interpolate(slice: &ArrayView2<u16>, y: f32, x: f32) -> u16 {
         let (height, width) = slice.dim();
 
@@ -38,10 +44,13 @@ impl Interpolator {
         let v10 = slice[[y1, x0]] as f32;
         let v11 = slice[[y1, x1]] as f32;
 
-        let v0 = v00.mul_add(one_minus_dx, v01 * dx);
-        let v1 = v10.mul_add(one_minus_dx, v11 * dx);
+        // Plain mul/add (not f32::mul_add): the SIMD path in `simd.rs` uses the
+        // same non-fused ops so both paths are bit-identical on every target,
+        // independent of hardware FMA availability.
+        let v0 = v00 * one_minus_dx + v01 * dx;
+        let v1 = v10 * one_minus_dx + v11 * dx;
 
-        v0.mul_add(one_minus_dy, v1 * dy) as u16
+        (v0 * one_minus_dy + v1 * dy) as u16
     }
 }
 

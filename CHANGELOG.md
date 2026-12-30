@@ -38,6 +38,25 @@ Changes relative to the published [0.2.1](#021---2026-11-27).
   `WindowCenter`/`WindowWidth`, in rescaled units (HU for CT), usable
   directly (plus the +32768 offset when `signed`). `None` when the series
   declares no window.
+- **Batched GPU extraction, ported to the f16 pipeline.**
+  [`Volume::get_images_from_axis`] and
+  `GpuInterpolator::extract_slices`/`extract_slices_u16` dispatch up to 64
+  slices per GPU submission with a single read-back, amortizing the fixed
+  submit/poll/map cost that dominates single-slice dispatches (see
+  `PERFORMANCE.md`; `examples/break_even` measures the crossover).
+- `GpuInterpolator::try_new` returns `None` when no GPU adapter is
+  available; the panicking `new` is deprecated.
+- Parallel volume loading: `.dcm` files are opened and decoded with rayon
+  (`load_from_file_paths` reads files in parallel, `par_iter` decode), and
+  skipped objects are reported instead of silently dropped.
+- `Volume::get_image_from_axis` returns `None` for unsupported
+  argument combinations instead of panicking via `unreachable!()`.
+- `Interpolation` is now `Copy`.
+- CI workflow (fmt, clippy `-D warnings`, test) and the
+  `break_even`/`cold_break_even`/`cold_start`/`inspect` examples.
+- `tests/gpu_batch.rs`: batched GPU output matches the single-slice path
+  exactly and stays close to the CPU reference; a ~150 MiB upload volume
+  matches too.
 - Unit tests for the loader, using in-memory synthetic DICOM objects
   (signed decode, modality rescale, clamping, window extraction).
 - SIMD (`wide::f32x8`) CPU interpolation: Coronal/Sagittal slices rendered
@@ -58,6 +77,7 @@ Detailed benchmarks and the optimization roadmap live in
 
 [`Volume::signed`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.signed
 [`Volume::default_window`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.default_window
+[`Volume::get_images_from_axis`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#method.get_images_from_axis
 
 ## [0.2.1] - 2026-11-27
 

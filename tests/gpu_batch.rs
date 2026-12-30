@@ -9,8 +9,7 @@ use dicom_volume::{
 use ndarray::Array3;
 
 fn synthetic_volume() -> Volume {
-    // Odd dimensions on purpose: the GPU packs four pixels per output word, so
-    // rows need padding whenever the width is not a multiple of four.
+    // Odd dimensions on purpose, to exercise any padding-sensitive paths.
     let (depth, height, width) = (8, 30, 45);
     let data = Array3::from_shape_fn((depth, height, width), |(z, y, x)| {
         ((z * 7919 + y * 131 + x) as u16).wrapping_mul(271)
@@ -32,8 +31,7 @@ fn batched_gpu_matches_single_gpu_and_cpu() {
         .build()
         .expect("failed to build tokio runtime");
     let volume = synthetic_volume();
-    let Some(mut gpu) = runtime.block_on(GpuInterpolator::try_new(&volume.data, volume.spacing))
-    else {
+    let Some(gpu) = runtime.block_on(GpuInterpolator::try_new(&volume.data)) else {
         eprintln!("no GPU adapter available, skipping");
         return;
     };
@@ -44,7 +42,8 @@ fn batched_gpu_matches_single_gpu_and_cpu() {
             &indices,
             orientation,
             Interpolation::Linear,
-            Some(&mut gpu),
+            None,
+            Some(&gpu),
         ));
         assert_eq!(batched.len(), indices.len());
 
@@ -54,7 +53,8 @@ fn batched_gpu_matches_single_gpu_and_cpu() {
                     index,
                     orientation,
                     Interpolation::Linear,
-                    Some(&mut gpu),
+                    None,
+                    Some(&gpu),
                 ))
                 .expect("single GPU slice");
             let cpu = runtime
@@ -62,6 +62,7 @@ fn batched_gpu_matches_single_gpu_and_cpu() {
                     index,
                     orientation,
                     Interpolation::Linear,
+                    None,
                     None,
                 ))
                 .expect("CPU slice");
@@ -104,17 +105,18 @@ fn batched_gpu_matches_single_gpu_and_cpu() {
             &[usize::MAX, 3],
             orientation,
             Interpolation::Linear,
-            Some(&mut gpu),
+            None,
+            Some(&gpu),
         ));
         assert!(mixed[0].is_none());
         assert!(mixed[1].is_some());
     }
 }
 
-/// A volume large enough that the texture upload spans several
-/// `write_texture` chunks (128 layers per 64 MiB chunk: 300 layers -> 3).
+/// A volume large enough that its texture upload (~150 MiB of f16) is a
+/// realistic worst case for the single `write_texture` call.
 #[test]
-fn gpu_upload_spanning_multiple_chunks_matches_cpu() {
+fn large_volume_gpu_matches_cpu() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("failed to build tokio runtime");
@@ -125,20 +127,20 @@ fn gpu_upload_spanning_multiple_chunks_matches_cpu() {
     });
     let volume = Volume::new(data, (1.0, 1.0, 1.0));
 
-    let Some(mut gpu) = runtime.block_on(GpuInterpolator::try_new(&volume.data, volume.spacing))
-    else {
+    let Some(gpu) = runtime.block_on(GpuInterpolator::try_new(&volume.data)) else {
         eprintln!("no GPU adapter available, skipping");
         return;
     };
 
-    // Coronal slices span all depth rows, so every uploaded chunk is read.
+    // Coronal slices span all depth rows, so the whole upload is read.
     for index in [0, depth / 2, depth - 1] {
         let gpu_image = runtime
             .block_on(volume.get_image_from_axis(
                 index,
                 Orientation::Coronal,
                 Interpolation::Linear,
-                Some(&mut gpu),
+                None,
+                Some(&gpu),
             ))
             .expect("GPU slice");
         let cpu_image = runtime
@@ -146,6 +148,7 @@ fn gpu_upload_spanning_multiple_chunks_matches_cpu() {
                 index,
                 Orientation::Coronal,
                 Interpolation::Linear,
+                None,
                 None,
             ))
             .expect("CPU slice");

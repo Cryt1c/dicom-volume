@@ -68,7 +68,9 @@ async fn gpu_and_cpu_slices_match() {
     }
 
     let volume = load_volume();
-    let gpu = GpuInterpolator::new(&volume.data).await;
+    let gpu = GpuInterpolator::try_new(&volume.data)
+        .await
+        .expect("adapter probe passed but interpolator creation failed");
 
     // Per-pixel tolerance. The GPU samples the volume through an f16
     // texture (~2^-11 relative error, worst case doubled by the filtered
@@ -145,7 +147,9 @@ async fn gpu_and_cpu_windowed_slices_match() {
     }
 
     let volume = load_volume();
-    let gpu = GpuInterpolator::new(&volume.data).await;
+    let gpu = GpuInterpolator::try_new(&volume.data)
+        .await
+        .expect("adapter probe passed but interpolator creation failed");
 
     // Explicit window spanning the middle of the value range, so pixels
     // land in all three regions (below, inside, above the window).
@@ -214,7 +218,9 @@ async fn gpu_and_cpu_raw_u16_slices_match() {
     }
 
     let volume = load_volume();
-    let gpu = GpuInterpolator::new(&volume.data).await;
+    let gpu = GpuInterpolator::try_new(&volume.data)
+        .await
+        .expect("adapter probe passed but interpolator creation failed");
 
     for (orientation, index) in cases(&volume) {
         let gpu_slice = volume

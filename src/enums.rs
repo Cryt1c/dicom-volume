@@ -5,7 +5,7 @@ pub enum Orientation {
     Sagittal = 2,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Copy, Default, Debug)]
 pub enum Interpolation {
     Linear,
     #[default]

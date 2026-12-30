@@ -18,7 +18,9 @@ fn stats(mut v: Vec<u128>) -> (u128, u128, u128) {
 async fn main() {
     let volume = VolumeLoader::load_from_directory(PathBuf::from("dicom"), SortBy::InstanceNumber)
         .expect("load");
-    let gpu = GpuInterpolator::new(&volume.data).await;
+    let gpu = GpuInterpolator::try_new(&volume.data)
+        .await
+        .expect("no GPU adapter supporting 16-bit float textures");
 
     let (_, _, w) = volume.dim();
     let index = w / 2;

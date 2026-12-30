@@ -6,6 +6,7 @@ use dicom::{
 };
 use dicom_dictionary_std::tags;
 use ndarray::{Array2, Array3, s};
+use rayon::prelude::*;
 use std::{fs, path::Path};
 use thiserror::Error;
 
@@ -45,9 +46,17 @@ impl VolumeLoader {
         sort_by: SortBy,
     ) -> Result<Volume, VolumeLoaderError> {
         let mut images_with_order: Vec<_> = dicom_objects
-            .iter()
+            .par_iter()
             .filter_map(|dicom_object| Self::extract_image_with_order(dicom_object, &sort_by))
             .collect();
+
+        let skipped = dicom_objects.len() - images_with_order.len();
+        if skipped > 0 {
+            eprintln!(
+                "skipped {skipped} of {} DICOM objects (missing pixel data, unsupported encoding, or missing sort tag)",
+                dicom_objects.len()
+            );
+        }
 
         if images_with_order.is_empty() {
             return Err(VolumeLoaderError::NoValidImages);
@@ -109,11 +118,13 @@ impl VolumeLoader {
 
     /// Load a volume from file paths
     pub fn load_from_file_paths(
-        paths: &[impl AsRef<Path>],
+        paths: &[impl AsRef<Path> + Sync],
         sort_by: SortBy,
     ) -> Result<Volume, VolumeLoaderError> {
-        let objects: Result<Vec<_>, _> =
-            paths.iter().map(|path| open_file(path.as_ref())).collect();
+        let objects: Result<Vec<_>, _> = paths
+            .par_iter()
+            .map(|path| open_file(path.as_ref()))
+            .collect();
 
         Self::load_from_dicom_objects(&objects?, sort_by)
     }

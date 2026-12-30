@@ -9,7 +9,10 @@ struct Uniforms {
     mode: u32,
     window_lo: f32,
     window_scale: f32,
-    _padding: vec2<u32>,
+    /// Element offset of this slice's region in `output_data`; nonzero when
+    /// several slices are dispatched in one batch.
+    output_base: u32,
+    _padding: u32,
 }
 
 @group(0) @binding(0) var volume_texture: texture_3d<f32>;
@@ -76,5 +79,5 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         out_value = u32(clamp(sampled_value * 255.0, 0.0, 255.0));
     }
     
-    output_data[y * uniforms.output_width + x] = out_value;
+    output_data[uniforms.output_base + y * uniforms.output_width + x] = out_value;
 }

@@ -35,6 +35,7 @@ fn main() {
         Orientation::Coronal,
         Interpolation::Linear,
         None,
+        None,
     ));
     let cpu_ms = start.elapsed().as_secs_f64() * 1000.0;
     std::hint::black_box(cpu);
@@ -43,9 +44,9 @@ fn main() {
     // volume upload is included. First-call pipeline/driver init lands in
     // `extract_ms` and is therefore included as well.
     let start = web_time::Instant::now();
-    let mut gpu = runtime
-        .block_on(GpuInterpolator::try_new(&volume.data, volume.spacing))
-        .expect("no GPU adapter supporting 16-bit normalized textures");
+    let gpu = runtime
+        .block_on(GpuInterpolator::try_new(&volume.data))
+        .expect("no GPU adapter supporting 16-bit float textures");
     let upload_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     let start = web_time::Instant::now();
@@ -53,7 +54,8 @@ fn main() {
         &indices,
         Orientation::Coronal,
         Interpolation::Linear,
-        Some(&mut gpu),
+        None,
+        Some(&gpu),
     ));
     let extract_ms = start.elapsed().as_secs_f64() * 1000.0;
     std::hint::black_box(gpu_result);

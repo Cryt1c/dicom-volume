@@ -280,9 +280,68 @@ impl Volume {
                 ImageBuffer::from_raw(width, height, pixel_data)
             }
 
-            // other combos (if any) — adjust as needed
-            _ => unreachable!(),
+            // other combinations (Axial ignores interpolation and is
+            // handled above) cannot occur
+            _ => None,
         }
+    }
+
+    /// Extracts several slices of the same orientation as grayscale u8
+    /// images, in input order.
+    ///
+    /// On the GPU path all valid slices are dispatched in a single
+    /// submission per batch, which amortizes the fixed submit/read-back
+    /// cost — the GPU's main advantage over the per-slice CPU path (see
+    /// `PERFORMANCE.md`). Invalid indices yield `None` at their position.
+    ///
+    /// `window` behaves as in [`get_image_from_axis`](Self::get_image_from_axis):
+    /// `None` applies the series' default VOI window, a `(center, width)`
+    /// overrides it (rescaled units). This method is `async`; the CPU path
+    /// resolves immediately.
+    pub async fn get_images_from_axis(
+        &self,
+        indices: &[usize],
+        orientation: Orientation,
+        interpolation: Interpolation,
+        window: Option<(f32, f32)>,
+        gpu_interpolator: Option<&GpuInterpolator>,
+    ) -> Vec<Option<ImageBuffer<Luma<u8>, Vec<u8>>>> {
+        let gpu_interpolation = matches!(interpolation, Interpolation::Linear)
+            && !matches!(orientation, Orientation::Axial);
+
+        if let (true, Some(gpu_interpolator)) = (gpu_interpolation, gpu_interpolator) {
+            let mut output: Vec<Option<ImageBuffer<Luma<u8>, Vec<u8>>>> =
+                (0..indices.len()).map(|_| None).collect();
+            let valid: Vec<(usize, usize)> = indices
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, index)| self.is_valid_index(*index, &orientation))
+                .collect();
+
+            if !valid.is_empty() {
+                let valid_indices: Vec<usize> = valid.iter().map(|(_, index)| *index).collect();
+                let (width, height) = self.get_output_dimensions(&orientation);
+                let resolved = self.resolved_window(window);
+                let slices = gpu_interpolator
+                    .extract_slices(&valid_indices, orientation, width, height, resolved)
+                    .await;
+                for ((position, _), pixel_data) in valid.into_iter().zip(slices) {
+                    output[position] = ImageBuffer::from_raw(width, height, pixel_data);
+                }
+            }
+
+            return output;
+        }
+
+        let mut output = Vec::with_capacity(indices.len());
+        for &index in indices {
+            output.push(
+                self.get_image_from_axis(index, orientation, interpolation, window, None)
+                    .await,
+            );
+        }
+        output
     }
 
     /// Extracts a slice as raw 16-bit data, optionally interpolated.

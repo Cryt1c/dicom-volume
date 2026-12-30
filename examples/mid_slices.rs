@@ -13,7 +13,9 @@ use dicom_volume::{
 async fn main() {
     let volume = VolumeLoader::load_from_directory(PathBuf::from("dicom"), SortBy::InstanceNumber)
         .expect("load");
-    let gpu = GpuInterpolator::new(&volume.data).await;
+    let gpu = GpuInterpolator::try_new(&volume.data)
+        .await
+        .expect("no GPU adapter supporting 16-bit float textures");
 
     // Volume dimensions are (z, y, x). Coronal slices are indexed along y,
     // sagittal slices along x.

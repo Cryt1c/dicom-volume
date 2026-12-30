@@ -117,18 +117,23 @@ about the same.
 
 ### GPU
 
-1. **Batch slices per submission.** A single 512×512 dispatch is far too
-   small to amortize submit + `poll` + staging-buffer map (the dominant cost
-   — note the huge min/avg/max spread). `extract_slices`/batched extraction
-   amortizes the fixed overhead across many slices; that is where the GPU
-   should shine.
+1. ~~Batch slices per submission~~ — **done**: `extract_slices`/
+   `extract_slices_u16` and `Volume::get_images_from_axis` dispatch up to
+   64 slices per submission with a single read-back (ported from `main`'s
+   unorm pipeline onto the f16 three-mode shader). `examples/break_even`
+   measures the CPU/GPU crossover over batch size; refresh its numbers
+   on AC power before quoting a break-even point.
 2. **Poll only what's needed.** `PollType` waiting on the whole device adds
-   latency per slice; poll the specific queue/future the readback depends
+   latency per batch; poll the specific queue/future the readback depends
    on.
 3. **Pipeline-friendly readback.** For interactive MPR scrubbing, keeping
    results on the GPU (rendering straight into a texture) avoids the
    readback entirely; the current `Vec<u8>` readback suits offline export,
    not per-frame use.
-4. **u16→f16 upload.** One-time cost in `GpuInterpolator::new` (~267 M
-   conversions for this volume); could be parallelized with rayon, but it
-   does not affect per-slice timings.
+4. **Chunked texture upload.** The volume is uploaded in a single
+   `write_texture` call; large volumes (~300+ layers) may trip backend
+   staging-buffer limits. `main`'s layer-chunked upload (64 MiB per call)
+   is the reference implementation if that becomes a problem. The u16→f16
+   conversion (~267 M values for this volume) could also be parallelized
+   with rayon; one-time cost in `try_new`, does not affect per-slice
+   timings.

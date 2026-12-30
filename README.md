@@ -23,8 +23,11 @@ aspect ratios. Slicing runs on the CPU (SIMD + rayon) or the GPU (wgpu compute s
     auto-apply the series' `WindowCenter`/`WindowWidth` (falling back to full-range).
   - `Volume::get_u16_slice_from_axis` — raw 16-bit values, no windowing or normalization,
     for ML pipelines or interactive windowing.
-- **GPU path** — wgpu compute-shader interpolation from an f16 3D texture; use it when
-  batching many slices (see [Performance](#performance)).
+- **GPU path** — wgpu compute-shader interpolation from an f16 3D texture;
+  `get_images_from_axis` / `extract_slices` dispatch up to 64 slices per GPU
+  submission with a single read-back, which is where the GPU pulls ahead of
+  the CPU (see [Performance](#performance)). `GpuInterpolator::try_new`
+  returns `None` on machines without a suitable adapter.
 - **Tested bit-parity** — every SIMD output stage is checked against its scalar reference
   bit-for-bit; GPU output is bounded window-aware against the CPU.
 
@@ -82,7 +85,9 @@ Upload the volume once, then pass the interpolator to each extraction:
 use dicom_volume::gpu_interpolator::GpuInterpolator;
 
 // assuming `volume` was loaded as above, inside the same async block
-let gpu = GpuInterpolator::new(volume.data()).await;
+let gpu = GpuInterpolator::try_new(&volume.data)
+    .await
+    .expect("no GPU adapter");
 let image = volume
     .get_image_from_axis(
         100,
@@ -93,6 +98,12 @@ let image = volume
     )
     .await;
 ```
+
+To render many slices at once, use `volume.get_images_from_axis(&indices, ...)` —
+on the GPU path all slices share one submission and read-back, amortizing the
+fixed per-call cost that dominates single-slice dispatches. `cargo run
+--release --example break_even` prints the measured CPU/GPU crossover for
+your machine.
 
 `get_image_from_axis` and `get_u16_slice_from_axis` are `async` regardless of the chosen
 path (the CPU path resolves immediately); callers provide a tokio runtime.
@@ -149,8 +160,11 @@ Headlines:
 - SIMD row lerp (`wide::f32x8`) + contiguous staging for sagittal made the CPU path
   **~11× faster** than the scalar baseline — it now beats a single-slice GPU dispatch on
   every orientation.
-- The GPU pays a fixed submit/poll/map overhead per slice; a single 512×512 dispatch is too
-  small to amortize it. The GPU shines when **batching many slices per submission**.
+- The GPU pays a fixed submit/poll/map overhead per call; a single 512×512
+  dispatch is too small to amortize it, but the batched path
+  (`get_images_from_axis`, up to 64 slices per submission) pays that cost
+  once for the whole batch — `cargo run --release --example break_even`
+  measures the crossover on your machine.
 - Sagittal is memory-bound on the CPU (1 KB stride per voxel in `(z, y, x)` layout);
   staging copies the plane contiguously first, which bought ~3.9×.
 - Numbers shift 2–3× on battery power; treat absolutes as approximate, relatives as stable.
@@ -173,15 +187,18 @@ will produce wrong results:
 
 31 unit tests (SIMD stages checked bit-for-bit against scalar references, synthetic
 `FileDicomObject`s — no `.dcm` files required) + 3 GPU/CPU parity integration tests
-(skipped without a wgpu adapter; prefer `dicom/`, fall back to a synthetic volume) + 1
-doctest. Run with `cargo test`.
+(skipped without a wgpu adapter; prefer `dicom/`, fall back to a synthetic volume) +
+2 GPU batch tests (batched output bit-identical to single-slice GPU) + 1 doctest.
+CI runs fmt, clippy `-D warnings`, and the test suite on every PR. Run locally with
+`cargo test`.
 
 ## Roadmap
 
 - Trilinear interpolation
 - Cubic interpolation
 - Caching of images
-- Batched GPU slice extraction (see [PERFORMANCE.md](PERFORMANCE.md))
+- Keep batched results on the GPU for interactive rendering (see
+  [PERFORMANCE.md](PERFORMANCE.md))
 
 ## License
 

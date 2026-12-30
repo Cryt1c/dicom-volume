@@ -204,6 +204,25 @@ impl Volume {
     }
 
     fn interpolate_slice(&self, slice: &ArrayView2<'_, u16>, width: u32, height: u32) -> Vec<u8> {
+        // Non-contiguous views (sagittal cuts: the column axis strides through
+        // memory in units of whole volume rows, so every gather wastes ~31/32
+        // of each cache line and pays 2-D bounds-checked indexing) are staged
+        // into a contiguous copy first. The copy pays each cache-line miss
+        // exactly once; the lerp then runs at contiguous (coronal) speed.
+        // Roughly halves sagittal extraction time (see PERFORMANCE.md).
+        if slice.strides()[1] == 1 {
+            Self::interpolate_contiguous(*slice, width, height)
+        } else {
+            let staged = slice.to_owned();
+            Self::interpolate_contiguous(staged.view(), width, height)
+        }
+    }
+
+    fn interpolate_contiguous(
+        slice: ArrayView2<'_, u16>,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
         let (slice_height, slice_width) = slice.dim();
         let width = width as usize;
         let height = height as usize;
@@ -237,8 +256,7 @@ impl Volume {
                 let y1 = (y0 + 1).min(slice_height - 1);
                 let dy = src_y - y0f;
 
-                simd::lerp_row(slice, y0, y1, dy, &xs, out_row);
-            });
+                simd::lerp_row(&slice, y0, y1, dy, &xs, out_row);            });
 
         pixel_data
     }

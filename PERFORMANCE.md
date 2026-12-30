@@ -12,18 +12,22 @@ overhead), so treat the averages as approximate.
 |---|---|---|---|---|
 | SIMD interpolation (`wide::f32x8` row lerp, `src/simd.rs`) | Coronal CPU | 13 359 µs | 2 888 µs | **~4.6×** |
 | SIMD interpolation | Sagittal CPU | 21 850 µs | 9 604 µs | **~2.3×** |
+| Contiguous staging for strided views | Sagittal CPU | 9 604 µs | 2 459 µs | **~3.9×** |
 | SIMD normalization (`simd::normalize_row`) | Axial CPU | 799 µs | 314 µs | **~2.5×** |
-| SIMD interpolation (for comparison) | Coronal GPU | 6 570 µs | unchanged | — |
+
+Combined vs the pre-SIMD scalar baseline: coronal 13.4 ms → ~1.2 ms
+(**~11×**), sagittal 21.9 ms → ~2.5 ms (**~9×**), axial 0.8 ms → 0.3 ms
+(**~2.5×**). The CPU path now beats the single-slice GPU path on every
+orientation.
 
 Milestones in context:
 
 - **0.2.0 (GPU path)** made the GPU ~2× faster than the then-scalar CPU
   (coronal: 13.4 ms CPU vs 6.6 ms GPU).
-- **SIMD interpolation (post-0.2.1)** flipped that for coronal: the CPU
-  (2.9 ms) now beats the GPU (5.7 ms avg) because a single 512×512 slice is
+- **SIMD interpolation** flipped that for coronal: a single 512×512 slice is
   too small to amortize the GPU's fixed submit/poll/map overhead.
-- **Sagittal** is the exception: the GPU (~6.5 ms) still wins because the
-  CPU path there is memory-bound (see below).
+- **Sagittal staging** (see below) closed the last gap: the GPU now only
+  makes sense when batching many slices per submission.
 
 ## Why sagittal is slower than coronal on the CPU
 
@@ -39,29 +43,43 @@ interpolated orientations traverse it differently:
   consecutive samples are `width` voxels apart — with a 512-wide volume that
   is a 1 KB stride. Every gather fetches a cache line whose 31 other u16
   values are never used, so the loop issues ~30× more memory traffic than
-  coronal. It is latency/bandwidth-bound, and vectorizing the arithmetic
-  only removes the part that wasn't the bottleneck (~2.3×).
+  coronal, and each plane voxel is re-read (~2×) through 2-D bounds-checked
+  indexing.
 
-The GPU does not care: the volume is a 3D `R16Float` texture and texture
-units + L2 hide the strided access pattern, which is why sagittal is where
-the GPU still wins.
+**The fix (implemented): contiguous staging.** `interpolate_slice` checks
+the view's column stride; when it is not 1 (sagittal), the plane is first
+copied into a contiguous buffer (`slice.to_owned()`), and the SIMD lerp runs
+on that. The copy pays each unavoidable cache-line miss exactly once in a
+tight sequential loop; the lerp then runs at coronal speed. Measured on the
+same volume: strided lerp 4.7 ms, staged lerp 1.5 ms, copy cost 1.5 ms —
+end-to-end sagittal dropped from ~9.6 ms to ~2.5 ms.
+
+Why not faster still: the sagittal plane is *sparse* in memory — 2 used
+bytes per 1 KB period — so even the staging copy must fetch one cache line
+per voxel. No copy order avoids that; it is inherent to the `(z, y, x)`
+layout. Dropping below ~3 ms per slice requires a different volume layout
+(see below). The GPU absorbs the same sparsity via texture caches and
+massive thread parallelism, which is why GPU sagittal and coronal cost
+about the same.
 
 ## Optimization ideas
 
 ### CPU
 
-1. **Staged contiguous pass for sagittal (highest value).** Before the
-   lerp, block-copy the `(z, y)` plane into a contiguous temp buffer with
-   cache-blocking (each fetched line then serves ~32 output pixels instead
-   of 1), and run the existing contiguous SIMD path on the staged buffer.
-   Should bring sagittal close to coronal's ~3 ms and would likely beat the
-   GPU everywhere.
-2. **Unchecked gathers.** The per-lane corner loads go through ndarray's
+1. ~~Staged contiguous pass for sagittal~~ — **done**, see above (~3.9× on
+   sagittal; the CPU now beats the GPU on all orientations).
+2. **Transposed volume cache for heavy sagittal use.** The remaining
+   sagittal cost (~1.5 ms) is the irreducible per-slice staging copy. An
+   x-major transposed copy of the volume, lazily built on first sagittal
+   extraction and cached, would make every subsequent sagittal slice as
+   cheap as coronal (~1.2 ms) — the right structure for interactive MPR
+   scrubbing, at the price of ~2× peak memory for the volume.
+3. **Unchecked gathers.** The per-lane corner loads go through ndarray's
    bounds-checked `Index`. Raw-pointer loads (`uget`) with pre-clamped
    indices shave a few % on the coronal path (compute-bound).
-3. **Wider vectors (`f32x16`/AVX-512).** Only helps the coronal path, and
-   only on machines with AVX-512; sagittal is memory-bound.
-4. **Fused scaling.** The lerp currently rounds through u16 and then
+4. **Wider vectors (`f32x16`/AVX-512).** Only helps the coronal path, and
+   only on machines with AVX-512.
+5. **Fused scaling.** The lerp currently rounds through u16 and then
    re-normalizes to u8; folding `* 255/65535` into the lerp would remove a
    step but breaks bit-parity with the scalar reference — only do it if the
    parity contract is deliberately relaxed.

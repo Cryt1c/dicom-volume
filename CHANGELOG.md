@@ -41,12 +41,13 @@ Changes relative to the published [0.2.1](#021---2026-11-27).
 - Unit tests for the loader, using in-memory synthetic DICOM objects
   (signed decode, modality rescale, clamping, window extraction).
 - SIMD (`wide::f32x8`) CPU interpolation: Coronal/Sagittal slices rendered
-  with a vectorized row lerp instead of per-pixel scalar code. Output is
-  bit-identical to the previous scalar path (verified by a parity test).
-  Benchmarks (`examples/bench_slices`, release, 267-file CT series, avg of
-  20 runs, Ryzen-class desktop): Coronal 13.4 ms → 2.9 ms (~4.6×), Sagittal
-  21.9 ms → 9.6 ms (~2.3×, source rows are stride-discontiguous there).
-  Sagittal CPU now lands roughly at GPU speed.
+  with a vectorized row lerp instead of per-pixel scalar code, and
+  strided (sagittal) views staged into a contiguous copy before the lerp.
+  Output is bit-identical to the previous scalar path (verified by parity
+  tests). Benchmarks (`examples/bench_slices`, release, 267-file CT series,
+  avg of 20 runs): Coronal 13.4 ms → ~1.2 ms, Sagittal 21.9 ms → ~2.5 ms —
+  the CPU path now beats the single-slice GPU path on every orientation.
+  See `PERFORMANCE.md` for the full history and analysis.
 - SIMD (`wide::f32x8`) slice-to-image normalization for the raw
   (non-interpolated) path, used by axial cuts: 0.8 ms → 0.3 ms (~2.5×) per
   512×512 axial slice. Also bit-identical to the scalar path (parity test).

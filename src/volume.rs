@@ -128,10 +128,24 @@ impl Volume {
     // Extract slice to image conversion
     fn slice_to_image(slice: &ArrayView2<'_, u16>) -> Option<ImageBuffer<Luma<u8>, Vec<u8>>> {
         let (height, width) = slice.dim();
-        let pixel_data: Vec<u8> = slice
-            .into_par_iter()
-            .map(|&v| Self::normalize_to_u8(v))
-            .collect();
+
+        let pixel_data: Vec<u8> = match slice.as_slice() {
+            // Contiguous slices (axial cuts of a standard-layout volume):
+            // SIMD normalization, 8 pixels per vector op.
+            Some(flat) => {
+                let mut out = vec![0u8; flat.len()];
+                out.par_chunks_mut(simd::LANES)
+                    .zip(flat.par_chunks(simd::LANES))
+                    .for_each(|(out_chunk, src_chunk)| simd::normalize_row(src_chunk, out_chunk));
+                out
+            }
+            // Non-contiguous views fall back to the scalar rayon path.
+            None => slice
+                .into_par_iter()
+                .map(|&v| Self::normalize_to_u8(v))
+                .collect(),
+        };
+
         ImageBuffer::from_raw(width as u32, height as u32, pixel_data)
     }
 
@@ -276,6 +290,31 @@ mod tests {
             })
             .flatten()
             .collect()
+    }
+
+    /// The SIMD slice-to-image normalization must produce bit-identical
+    /// output to the scalar `normalize_to_u8`, including the scalar tail.
+    #[test]
+    fn simd_normalize_matches_scalar_reference() {
+        // Awkward shape (13 wide, not a multiple of 8) plus extreme values.
+        let values: Vec<u16> = (0..13 * 5 * 5)
+            .map(|i| match i % 5 {
+                0 => 0,
+                1 => 65535,
+                2 => 1,
+                3 => 65534,
+                _ => ((i * 9973) % 65536) as u16,
+            })
+            .collect();
+        let data = Array3::from_shape_vec((5, 5, 13), values).unwrap();
+        let volume = Volume::new(data, (1.0, 1.0, 1.0));
+
+        let slice = volume.get_slice_from_axis(2, &Orientation::Axial).unwrap();
+        let image = Volume::slice_to_image(&slice).unwrap();
+
+        let flat = slice.as_slice().unwrap();
+        let expected: Vec<u8> = flat.iter().map(|&v| Volume::normalize_to_u8(v)).collect();
+        assert_eq!(image.as_raw(), &expected);
     }
 
     /// The SIMD interpolation path must produce bit-identical output to the

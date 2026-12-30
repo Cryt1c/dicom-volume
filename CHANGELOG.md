@@ -47,6 +47,9 @@ Changes relative to the published [0.2.1](#021---2026-11-27).
   20 runs, Ryzen-class desktop): Coronal 13.4 ms → 2.9 ms (~4.6×), Sagittal
   21.9 ms → 9.6 ms (~2.3×, source rows are stride-discontiguous there).
   Sagittal CPU now lands roughly at GPU speed.
+- SIMD (`wide::f32x8`) slice-to-image normalization for the raw
+  (non-interpolated) path, used by axial cuts: 0.8 ms → 0.3 ms (~2.5×) per
+  512×512 axial slice. Also bit-identical to the scalar path (parity test).
 - This changelog.
 
 [`Volume::signed`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.signed

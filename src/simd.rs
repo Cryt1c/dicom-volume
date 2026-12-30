@@ -18,7 +18,41 @@ use wide::f32x8;
 use crate::volume::Volume;
 
 /// Lanes processed per SIMD chunk.
-const LANES: usize = 8;
+pub(crate) const LANES: usize = 8;
+
+/// Normalizes `src` (u16 voxel values) to u8 grayscale (`v / 65535 * 255`)
+/// using SIMD, writing `LANES` pixels per vector op.
+///
+/// Bit-identical to [`Volume::normalize_to_u8`]: the u16→f32 conversion is
+/// exact, and the vectorized divide/multiply/clamp mirror the scalar
+/// expression. The trailing `src.len() % LANES` values use the scalar path.
+pub(crate) fn normalize_row(src: &[u16], out: &mut [u8]) {
+    debug_assert_eq!(src.len(), out.len());
+    let n = src.len();
+
+    let mut chunk = 0;
+    while chunk + LANES <= n {
+        // u16 -> f32 is exact for every u16 value.
+        let mut vals = [0.0f32; LANES];
+        for i in 0..LANES {
+            vals[i] = src[chunk + i] as f32;
+        }
+
+        // Same expression as Volume::normalize_to_u8 (the clamp is a no-op
+        // for u16 input but kept for exact parity).
+        let v = f32x8::from(vals) / f32x8::splat(65535.0) * f32x8::splat(255.0);
+        let v = v.clamp(f32x8::ZERO, f32x8::splat(255.0));
+
+        for (i, value) in v.to_array().into_iter().enumerate() {
+            out[chunk + i] = value as u8;
+        }
+        chunk += LANES;
+    }
+
+    for i in chunk..n {
+        out[i] = Volume::normalize_to_u8(src[i]);
+    }
+}
 
 /// Renders one output row of an interpolated slice using SIMD.
 ///

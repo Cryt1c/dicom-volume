@@ -32,7 +32,7 @@ Library crate (`cdylib` + `rlib`) plus a cargo example. No binary, no workspace.
 | `src/volume.rs` | `Volume` — holds `Array3<u16>` data, extracts slices along axial/coronal/sagittal axes |
 | `src/enums.rs` | `Orientation`, `Interpolation`, `SortBy` |
 | `src/interpolator.rs` | `Interpolator` (crate-private) — isotropic dimension calc + scalar bilinear interpolation (reference for the SIMD path) |
-| `src/simd.rs` | SIMD (crate-private, `wide::f32x8`) row lerp for CPU interpolation — bit-identical to the scalar reference |
+| `src/simd.rs` | SIMD (crate-private, `wide::f32x8`) row lerp + u16→u8 normalization — bit-identical to the scalar reference |
 | `src/gpu_interpolator.rs` | `GpuInterpolator` — wgpu compute-shader interpolation |
 | `src/shaders/volume_slice_f16.wgsl` | WGSL compute shader (f16 texture samples), `include_str!`-ed by `gpu_interpolator.rs` |
 | `examples/bench_slices.rs` | CPU vs GPU timing bench, writes `result_cpu.png` / `result_gpu.png` |
@@ -59,7 +59,7 @@ wgpu 27: volume uploaded once as a 3D `R16Float` texture with a linear-filtering
 
 ## Testing
 
-24 unit tests + 1 doctest. `volume_loader` tests build synthetic `FileDicomObject<InMemDicomObject>`s in memory (`synthetic_object` helper in `src/volume_loader.rs`) — no `.dcm` files required. `volume::tests::simd_interpolation_matches_scalar_reference` checks the SIMD interpolation against the scalar reference bit-for-bit.
+25 unit tests + 1 doctest. `volume_loader` tests build synthetic `FileDicomObject<InMemDicomObject>`s in memory (`synthetic_object` helper in `src/volume_loader.rs`) — no `.dcm` files required. `volume::tests::simd_interpolation_matches_scalar_reference` and `volume::tests::simd_normalize_matches_scalar_reference` check both SIMD paths against the scalar reference bit-for-bit.
 
 Gotcha: `to_multi_float32` does **not** split a single `Str` on `\`; multi-valued elements (e.g. `PixelSpacing`, multi-window `WindowCenter`) must be constructed as `PrimitiveValue::Strs([...])` with one entry per value. (Real files are unaffected — the parser splits them.)
 

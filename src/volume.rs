@@ -263,6 +263,14 @@ impl Volume {
                 Self::slice_to_image(&slice, transform.as_ref())
             }
 
+            // No resampling: the raw slice as stored, for every
+            // orientation (mirrors `get_u16_slice_from_axis`). The GPU
+            // interpolator is not needed — nothing is interpolated.
+            (Interpolation::None, _, _) => {
+                let slice = self.get_slice_from_axis(index, &orientation)?;
+                Self::slice_to_image(&slice, transform.as_ref())
+            }
+
             // Linear + GPU available => use GPU
             (Interpolation::Linear, _, Some(gpu_interpolator)) => {
                 let (width, height) = self.get_output_dimensions(&orientation);
@@ -279,10 +287,6 @@ impl Volume {
                 let pixel_data = self.interpolate_slice(&slice, width, height, transform.as_ref());
                 ImageBuffer::from_raw(width, height, pixel_data)
             }
-
-            // other combinations (Axial ignores interpolation and is
-            // handled above) cannot occur
-            _ => None,
         }
     }
 
@@ -846,6 +850,47 @@ mod tests {
                 .expect("valid index");
             assert_eq!(slice.dim(), (3, 1));
             assert_eq!(slice.as_slice().unwrap(), &[100u16, 31768, 65535]);
+        });
+    }
+
+    /// `Interpolation::None` returns the raw (unresampled) slice for every
+    /// orientation in the u8 path too — including Coronal/Sagittal, where
+    /// `Linear` would resample. The result must not be `None`, and its
+    /// dimensions are the raw slice's, not the interpolated ones.
+    #[test]
+    fn interpolation_none_returns_raw_slice_for_all_orientations() {
+        // (z, y, x) = (4, 8, 16), spacing makes interpolated dims differ
+        // from the raw ones so a raw result is distinguishable.
+        let data = Array3::from_shape_fn((4, 8, 16), |(z, y, x)| (z * 128 + y * 16 + x) as u16);
+        let volume = Volume::new(data, (1.0, 1.0, 2.0));
+        assert_ne!(
+            volume.interpolated_dim,
+            (4, 8, 16),
+            "test requires resampled dims to differ"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (orientation, raw_dims) in [
+                (Orientation::Axial, (8usize, 16usize)),
+                (Orientation::Coronal, (4, 16)),
+                (Orientation::Sagittal, (4, 8)),
+            ] {
+                let Some(image) = volume
+                    .get_image_from_axis(0, orientation, Interpolation::None, None, None)
+                    .await
+                else {
+                    panic!("{orientation:?} raw slice must not be None");
+                };
+                assert_eq!(
+                    image.dimensions(),
+                    (raw_dims.1 as u32, raw_dims.0 as u32),
+                    "{orientation:?}: raw (height, width)"
+                );
+            }
         });
     }
 }

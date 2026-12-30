@@ -65,7 +65,8 @@ struct Uniforms {
 /// Number of slices dispatched (and read back) per GPU submission. Every
 /// slice of a batch pays the fixed submit/poll/map round-trip only once,
 /// so larger batches amortize it — but the whole batch's output must fit
-/// one staging buffer, so cap it.
+/// one staging buffer, so [`GpuInterpolator::batch_size`] reduces it for
+/// very large slices.
 const MAX_BATCH: usize = 64;
 
 /// Full-range u8 output (legacy `v / 65535 * 255` normalize).
@@ -413,6 +414,18 @@ impl GpuInterpolator {
         result
     }
 
+    /// Slices per batch: `MAX_BATCH`, reduced when the whole batch's
+    /// output (and staging copy) would exceed the adapter's
+    /// `max_buffer_size` (256 MiB by default) — a full batch of very
+    /// large slices would otherwise fail wgpu buffer validation. Also
+    /// keeps every batch's total pixel count well inside `u32`, which the
+    /// shader's `output_base` uniform is subject to.
+    fn batch_size(&self, target_width: u32, target_height: u32) -> usize {
+        let slice_bytes = (target_width * target_height) as u64 * std::mem::size_of::<u32>() as u64;
+        let by_buffer = self.device.limits().max_buffer_size / slice_bytes.max(1);
+        MAX_BATCH.min(by_buffer.max(1) as usize)
+    }
+
     /// Resolves a VOI window into the shader's windowed-mode constants.
     fn window_uniforms(window: Option<(f32, f32)>) -> (u32, f32, f32) {
         match window {
@@ -512,8 +525,9 @@ impl GpuInterpolator {
         window: Option<(f32, f32)>,
     ) -> Vec<Vec<u8>> {
         let (mode, window_lo, window_scale) = Self::window_uniforms(window);
+        let batch = self.batch_size(target_width, target_height);
         let mut result = Vec::with_capacity(slice_indices.len());
-        for chunk in slice_indices.chunks(MAX_BATCH) {
+        for chunk in slice_indices.chunks(batch) {
             let uniforms = self.batched_uniforms(
                 chunk,
                 orientation,
@@ -569,8 +583,9 @@ impl GpuInterpolator {
         target_width: u32,
         target_height: u32,
     ) -> Vec<Vec<u16>> {
+        let batch = self.batch_size(target_width, target_height);
         let mut result = Vec::with_capacity(slice_indices.len());
-        for chunk in slice_indices.chunks(MAX_BATCH) {
+        for chunk in slice_indices.chunks(batch) {
             let uniforms = self.batched_uniforms(
                 chunk,
                 orientation,

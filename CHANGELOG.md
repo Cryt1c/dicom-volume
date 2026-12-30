@@ -24,7 +24,9 @@ Changes relative to the published [0.2.1](#021---2026-11-27).
   is executor-agnostic; consumers that used the crate's `tokio` re-export
   implicitly must add their own `tokio` dependency.
 - **No `dicom-volume` binary target anymore.** The demo driver was removed;
-  `examples/bench_slices.rs` covers the same ground.
+  `examples/bench_slices.rs` covers the same ground. The `benches/slices.rs`
+  bench harness was dropped in the merge as well; the timing methodology
+  lives on in the examples and `PERFORMANCE.md`.
 
 ### Added
 
@@ -59,6 +61,17 @@ Changes relative to the published [0.2.1](#021---2026-11-27).
   matches too.
 - Unit tests for the loader, using in-memory synthetic DICOM objects
   (signed decode, modality rescale, clamping, window extraction).
+
+### Fixed
+
+- `Volume::get_image_from_axis` with `Interpolation::None` now returns the
+  raw (unresampled) slice for Coronal/Sagittal as documented, instead of
+  `None` (previously a panic via `unreachable!()`); the u8 flavor now
+  matches `get_u16_slice_from_axis`. Covered by
+  `interpolation_none_returns_raw_slice_for_all_orientations`.
+- The batched GPU path reduces its batch size when a full `MAX_BATCH` of
+  very large slices would exceed the adapter's `max_buffer_size` (256 MiB
+  by default), instead of failing wgpu buffer validation.
 - SIMD (`wide::f32x8`) CPU interpolation: Coronal/Sagittal slices rendered
   with a vectorized row lerp instead of per-pixel scalar code, and
   strided (sagittal) views staged into a contiguous copy before the lerp.
@@ -75,9 +88,9 @@ Changes relative to the published [0.2.1](#021---2026-11-27).
 Detailed benchmarks and the optimization roadmap live in
 [`PERFORMANCE.md`](PERFORMANCE.md).
 
-[`Volume::signed`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.signed
-[`Volume::default_window`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#structfield.default_window
-[`Volume::get_images_from_axis`]: https://docs.rs/dicom-volume/0.3.0/dicom_volume/volume/struct.Volume.html#method.get_images_from_axis
+[`Volume::signed`]: https://docs.rs/dicom-volume/latest/dicom_volume/volume/struct.Volume.html#structfield.signed
+[`Volume::default_window`]: https://docs.rs/dicom-volume/latest/dicom_volume/volume/struct.Volume.html#structfield.default_window
+[`Volume::get_images_from_axis`]: https://docs.rs/dicom-volume/latest/dicom_volume/volume/struct.Volume.html#method.get_images_from_axis
 
 ## [0.2.1] - 2026-11-27
 

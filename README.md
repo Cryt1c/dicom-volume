@@ -25,7 +25,8 @@ aspect ratios. Slicing runs on the CPU (SIMD + rayon) or the GPU (wgpu compute s
     for ML pipelines or interactive windowing.
 - **GPU path** — wgpu compute-shader interpolation from an f16 3D texture;
   `get_images_from_axis` / `extract_slices` dispatch up to 64 slices per GPU
-  submission with a single read-back, which is where the GPU pulls ahead of
+  submission (fewer for very large slices, bounded by the adapter's buffer
+  limit) with a single read-back, which is where the GPU pulls ahead of
   the CPU (see [Performance](#performance)). `GpuInterpolator::try_new`
   returns `None` on machines without a suitable adapter.
 - **Tested bit-parity** — every SIMD output stage is checked against its scalar reference

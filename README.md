@@ -193,14 +193,6 @@ will produce wrong results:
 CI runs fmt, clippy `-D warnings`, and the test suite on every PR. Run locally with
 `cargo test`.
 
-## Roadmap
-
-- Trilinear interpolation
-- Cubic interpolation
-- Caching of images
-- Keep batched results on the GPU for interactive rendering (see
-  [PERFORMANCE.md](PERFORMANCE.md))
-
 ## License
 
 Apache-2.0. Contributions are highly welcome!
